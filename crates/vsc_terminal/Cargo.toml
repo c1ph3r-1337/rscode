@@ -1,0 +1,11 @@
+[package]
+name = "vsc_terminal"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+portable-pty.workspace = true

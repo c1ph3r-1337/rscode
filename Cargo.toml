@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vsc_core",
+    "crates/vsc_theme",
+    "crates/vsc_syntax",
+    "crates/vsc_terminal",
+    "crates/vsc_lsp",
+    "crates/vsc_git",
+    "crates/vsc_ui",
+    "crates/vsc_app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+parking_lot = "0.12.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+smallvec = "1.13"
+
+# GPUI 120fps native stack (Zed GPUI)
+gpui = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", features = ["wayland", "x11"] }
+gpui_tokio = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6" }
+
+# Pure-Rust core & engine crates
+ropey = "1.6.1"
+ignore = "0.4"
+notify = "8.2"
+nucleo-matcher = "0.3"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+rust-embed = "8.11"
+portable-pty = "0.9.0"
+alacritty_terminal = { git = "https://github.com/zed-industries/alacritty", rev = "4c129667ce56611becdc82de6e28218c80e2e88f" }
+lsp-types = { git = "https://github.com/zed-industries/lsp-types", rev = "f4dfa89a21ca35cd929b70354b1583fabae325f8" }
+gix = { version = "0.91", default-features = false, features = ["status", "sha1", "excludes"] }
+tree-sitter = "0.26.9"
+tree-sitter-rust = "0.24.2"
+tree-sitter-json = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.1"
+tree-sitter-css = "0.23"
+tree-sitter-html = "0.23"
+
+# Internal workspace crates
+vsc_core = { path = "crates/vsc_core" }
+vsc_theme = { path = "crates/vsc_theme" }
+vsc_syntax = { path = "crates/vsc_syntax" }
+vsc_terminal = { path = "crates/vsc_terminal" }
+vsc_lsp = { path = "crates/vsc_lsp" }
+vsc_git = { path = "crates/vsc_git" }
+vsc_ui = { path = "crates/vsc_ui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

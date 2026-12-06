@@ -1,0 +1,18 @@
+[package]
+name = "vsc_app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vscode-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_tokio.workspace = true
+vsc_core.workspace = true
+vsc_theme.workspace = true
+vsc_ui.workspace = true

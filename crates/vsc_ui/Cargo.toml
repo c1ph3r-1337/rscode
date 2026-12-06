@@ -1,0 +1,25 @@
+[package]
+name = "vsc_ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_tokio.workspace = true
+nucleo-matcher.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+unicode-segmentation.workspace = true
+vsc_core.workspace = true
+vsc_git.workspace = true
+vsc_lsp.workspace = true
+vsc_syntax.workspace = true
+vsc_terminal.workspace = true
+vsc_theme.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

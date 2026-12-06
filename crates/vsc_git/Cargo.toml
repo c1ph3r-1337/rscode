@@ -1,0 +1,9 @@
+[package]
+name = "vsc_git"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gix.workspace = true
