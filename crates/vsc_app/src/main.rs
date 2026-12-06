@@ -18,12 +18,13 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 titlebar: None,
+                app_id: Some("rscode".to_string()),
                 window_decorations: Some(WindowDecorations::Server),
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| WorkbenchView::new(root, window, cx)),
         )
-        .expect("failed to open vscode-rust window");
+        .expect("failed to open rscode window");
     });
 }

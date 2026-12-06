@@ -203,7 +203,7 @@ impl WorkbenchView {
             self.open_file(&path, window, cx);
         } else {
             let welcome = concat!(
-                "// Welcome to vscode-rust (Pure Rust + GPUI 120fps)\n",
+                "// Welcome to rscode (Pure Rust + GPUI 120fps)\n",
                 "// Shortcuts:\n",
                 "//   Ctrl+P        Quick Open (Centered + Blur)\n",
                 "//   Ctrl+Shift+P  Command Palette\n",

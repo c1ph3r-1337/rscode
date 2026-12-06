@@ -1,4 +1,4 @@
-# vscode-rs
+# rscode
 
 A minimal, borderless, 120fps native Linux code editor written in pure Rust using Zed's **GPUI** (`wgpu` + Wayland/X11) stack, recreating VS Code's core workbench with low RAM overhead and zero Electron/Node.js runtime.
 
@@ -29,13 +29,14 @@ A minimal, borderless, 120fps native Linux code editor written in pure Rust usin
 | `Ctrl+D` | Select Next Occurrence (Multi-Cursor) |
 | `Ctrl+=` / `Ctrl+-` | Increase / Decrease Editor Font Size |
 
-## Build from Source
+## Build & Install
 
 ```bash
-git clone https://github.com/c1ph3r-1337/vscode-rs.git
-cd vscode-rs
+git clone https://github.com/c1ph3r-1337/rscode.git
+cd rscode
 cargo build --release -p vsc_app
-./target/release/vscode-rs /path/to/project
+./install.sh
+rscode /path/to/project
 ```
 
-Configuration is stored at `~/.config/vscode-rust/settings.json`.
+Configuration is stored at `~/.config/rscode/settings.json`.

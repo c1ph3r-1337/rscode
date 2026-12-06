@@ -73,7 +73,7 @@ impl UserSettings {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("vscode-rust").join("settings.json")
+        base.join("rscode").join("settings.json")
     }
 
     pub fn load_or_default(path: &Path) -> Self {

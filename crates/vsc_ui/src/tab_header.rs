@@ -135,7 +135,7 @@ pub fn render_tab_header<V: 'static>(
             div()
                 .text_sm()
                 .text_color(muted)
-                .child("vscode-rs")
+                .child("rscode")
                 .into_any_element()
         };
 
