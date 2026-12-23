@@ -6,13 +6,29 @@ mod syntax;
 mod theme;
 mod workbench;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
-use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{AppContext, AssetSource, Bounds, Result, SharedString, WindowBounds, WindowOptions, px, size};
+
+struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "logo.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo.svg"))),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
+        Ok(vec!["logo.svg".into()])
+    }
+}
 
 fn main() {
     let arg = std::env::args().nth(1).map(PathBuf::from);
-    gpui_platform::application().run(move |cx| {
+    gpui_platform::application().with_assets(EmbeddedAssets).run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1260.0), px(780.0)), cx);
         let initial = arg.clone();
         cx.open_window(

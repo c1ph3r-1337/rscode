@@ -1028,8 +1028,10 @@ impl Workbench {
             )
     }
 
-    fn render_greeter(&self, cx: &mut Context<Self>) -> Div {
+    fn render_greeter(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.theme;
+        let vp = window.viewport_size();
+        let logo_sz = (f32::from(vp.width).min(f32::from(vp.height)) * 0.14).clamp(64.0, 156.0);
         let btn = |id: &'static str, label: &'static str, accent: bool| {
             div()
                 .id(id)
@@ -1061,7 +1063,8 @@ impl Workbench {
                     .flex_col()
                     .items_center()
                     .gap(px(self.s(8.0)))
-                    .child(div().text_size(px(self.s(36.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
+                    .child(gpui::svg().path("logo.svg").size(px(logo_sz)).text_color(t.accent))
+                    .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
                     .child(div().text_size(px(self.s(14.0))).text_color(t.fg_muted).child("Native GPUI Code Editor • rust-analyzer • Kitty Terminal")),
             )
             .child(
@@ -2081,12 +2084,12 @@ impl Focusable for Workbench {
 }
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let show_sidebar = self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some());
         let main_area = match &self.editor {
             Some(buf) => self.render_editor(buf, cx).into_any_element(),
-            None => self.render_greeter(cx).into_any_element(),
+            None => self.render_greeter(window, cx).into_any_element(),
         };
         let main_column = div()
             .flex_1()
