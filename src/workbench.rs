@@ -252,7 +252,7 @@ impl Workbench {
                         }
                     }
                     if let Some(at) = wb.hints_refresh_at
-                        && at.elapsed() >= Duration::from_millis(260)
+                        && at.elapsed() >= Duration::from_millis(80)
                     {
                         wb.hints_refresh_at = None;
                         if let (Some(client), Some(buf)) = (&wb.lsp, &wb.editor)
@@ -355,7 +355,9 @@ impl Workbench {
                 self.config.push_recent_file(&abs);
                 self.config.save();
                 if buf.is_rust() {
-                    let lsp_root = find_cargo_root(&abs).or_else(|| self.workspace.clone());
+                    let lsp_root = find_cargo_workspace_root(&abs)
+                        .or_else(|| find_cargo_root(&abs))
+                        .or_else(|| self.workspace.clone());
                     if let Some(root) = lsp_root
                         && self.lsp.as_ref().is_none_or(|c| c.root != root)
                     {
@@ -4904,6 +4906,20 @@ fn run_command_for_rust_file(path: &Path, has_fn_main: bool) -> (String, Option<
         return rustc_cmd();
     }
     ("cargo run".to_owned(), Some(cargo_root))
+}
+
+fn find_cargo_workspace_root(file: &Path) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        let manifest = d.join("Cargo.toml");
+        if manifest.is_file()
+            && std::fs::read_to_string(&manifest).is_ok_and(|t| t.contains("[workspace]"))
+        {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
 }
 
 fn find_cargo_root(file: &Path) -> Option<PathBuf> {
