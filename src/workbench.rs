@@ -240,7 +240,12 @@ impl Workbench {
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let abs = std::fs::canonicalize(&path).unwrap_or(path);
         match BufferState::from_file(abs.clone()) {
-            Ok(buf) => {
+            Ok(mut buf) => {
+                if let Some(prev) = &self.editor
+                    && prev.find_open
+                {
+                    buf.carry_find_from(prev);
+                }
                 if self.workspace.is_none()
                     && let Some(parent) = abs.parent().map(Path::to_path_buf)
                 {
@@ -891,6 +896,21 @@ impl Workbench {
             if let Some(buf) = &mut self.editor {
                 buf.open_find();
                 self.overlay = OverlayMode::None;
+                self.terminal_focused = false;
+                self.ext_search_focused = false;
+                self.context_menu = None;
+            }
+            cx.notify();
+            return;
+        }
+        if key == "f3"
+            && let Some(buf) = &mut self.editor
+            && buf.find_open
+        {
+            if shift {
+                buf.find_prev();
+            } else {
+                buf.find_next();
             }
             cx.notify();
             return;
@@ -1050,9 +1070,16 @@ impl Workbench {
             if let Some(buf) = &mut self.editor {
                 match key {
                     "escape" => buf.close_find(),
+                    "backspace" if ctrl => buf.find_clear_word(),
                     "backspace" => buf.find_backspace(),
+                    "delete" => buf.find_delete_forward(),
+                    "left" => buf.find_move_cursor(-1),
+                    "right" => buf.find_move_cursor(1),
+                    "home" => buf.find_home(),
+                    "end" => buf.find_end(),
                     "enter" if shift => buf.find_prev(),
                     "enter" => buf.find_next(),
+                    _ if ctrl && key.eq_ignore_ascii_case("a") => buf.find_select_all(),
                     _ if !ctrl && let Some(ch) = &ks.key_char => buf.find_insert_char(ch),
                     _ => {}
                 }
@@ -1398,6 +1425,53 @@ impl Workbench {
         }
     }
 
+    /// Splits syntax tokens along exact find-match byte ranges so matched words/strings glow cleanly.
+    fn highlight_find_matches(
+        tokens: Vec<(String, Rgba, bool)>,
+        matches: &[(usize, usize, bool)],
+        other_bg: Rgba,
+        active_bg: Rgba,
+    ) -> Vec<(String, Rgba, bool, Option<Rgba>)> {
+        if matches.is_empty() {
+            return tokens.into_iter().map(|(s, c, it)| (s, c, it, None)).collect();
+        }
+        let mut out = Vec::with_capacity(tokens.len() + matches.len() * 2);
+        let mut byte_pos = 0usize;
+        for (text, color, italic) in tokens {
+            let tok_len = text.len();
+            let tok_end = byte_pos + tok_len;
+            let mut cur = byte_pos;
+            for &(ms, me, is_active) in matches {
+                if me <= cur || ms >= tok_end {
+                    continue;
+                }
+                let ov_s = ms.max(cur);
+                let ov_e = me.min(tok_end);
+                if ov_s > cur {
+                    let a = cur - byte_pos;
+                    let b = ov_s - byte_pos;
+                    if text.is_char_boundary(a) && text.is_char_boundary(b) {
+                        out.push((text[a..b].to_owned(), color, italic, None));
+                    }
+                }
+                let a = ov_s - byte_pos;
+                let b = ov_e - byte_pos;
+                if text.is_char_boundary(a) && text.is_char_boundary(b) && b > a {
+                    out.push((text[a..b].to_owned(), color, italic, Some(if is_active { active_bg } else { other_bg })));
+                }
+                cur = ov_e;
+            }
+            if cur < tok_end {
+                let a = cur - byte_pos;
+                if text.is_char_boundary(a) {
+                    out.push((text[a..].to_owned(), color, italic, None));
+                }
+            }
+            byte_pos = tok_end;
+        }
+        out
+    }
+
     fn colorize_brackets(tokens: Vec<(String, Rgba, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool)> {
         let mut out = Vec::with_capacity(tokens.len());
         for (text, color, italic) in tokens {
@@ -1708,7 +1782,16 @@ impl Workbench {
             }
             m
         };
-        let find_active = buf.find_matches.get(buf.find_active);
+        let mut find_by_line: HashMap<usize, Vec<(usize, usize, bool)>> = HashMap::new();
+        if buf.find_open && !buf.find_query.is_empty() {
+            for (mi, m) in buf.find_matches.iter().enumerate() {
+                find_by_line
+                    .entry(m.line)
+                    .or_default()
+                    .push((m.col, m.col + m.len, mi == buf.find_active));
+            }
+        }
+        let find_active_bg = rgba(0xea7a2288);
 
         let mut bracket_depths = vec![0usize; buf.lines.len()];
         let mut running_depth = 0usize;
@@ -1751,7 +1834,7 @@ impl Workbench {
             let line_diags = diag_by_line.get(&line_idx);
             let has_error = line_diags.is_some_and(|ds| ds.iter().any(|d| d.severity == 1));
             let has_warn = !has_error && line_diags.is_some_and(|ds| ds.iter().any(|d| d.severity == 2));
-            let is_find_line = buf.find_open && find_active.is_some_and(|m| m.line == line_idx);
+            let line_find_spans = find_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
 
             // CodeLens: `▶ Run | ⚙ Debug` right above `fn main()`.
             if main_lines.contains(&line_idx) {
@@ -1783,6 +1866,7 @@ impl Workbench {
             let line_sem = sem_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
             let mut bdepth = bracket_depths.get(line_idx).copied().unwrap_or(0);
             let tokens = Self::colorize_brackets(self.render_line_tokens(line, line_sem), &mut bdepth);
+            let highlighted_tokens = Self::highlight_find_matches(tokens, line_find_spans, t.find_match, find_active_bg);
             let mut code_row = div()
                 .relative()
                 .flex()
@@ -1790,7 +1874,6 @@ impl Workbench {
                 .flex_1()
                 .min_w_0()
                 .pl(px(self.s(12.0)))
-                .when(is_find_line, |el| el.bg(t.find_match))
                 .text_size(px(font_sz))
                 .font_family(SharedString::from(self.config.font_family.clone()));
 
@@ -1809,11 +1892,12 @@ impl Workbench {
                 );
             }
 
-            for (text, color, italic) in tokens {
+            for (text, color, italic, bg_hl) in highlighted_tokens {
                 code_row = code_row.child(
                     div()
                         .whitespace_nowrap()
                         .text_color(color)
+                        .when_some(bg_hl, |el, bg| el.bg(bg).rounded(px(2.0)))
                         .when(italic, |el| el.italic())
                         .child(text),
                 );
@@ -1967,10 +2051,19 @@ impl Workbench {
             box_el
         });
 
-        // Isolated Finder widget (top-right inside editor).
+        // Isolated Finder widget (top-right inside editor) — stays open across files until closed.
         let find_bar = buf.find_open.then(|| {
             let status = buf.find_status();
             let cs = buf.find_case_sensitive;
+            let q = &buf.find_query;
+            let fcur = buf.find_cursor.min(q.len());
+            let fcur = if q.is_char_boundary(fcur) { fcur } else { q.len() };
+            let (q_before, q_after) = q.split_at(fcur);
+            let q_before = q_before.to_owned();
+            let q_after = q_after.to_owned();
+            let q_empty = q.is_empty();
+            let q_focused = buf.find_focused;
+            let q_sel_all = buf.find_select_all;
             div()
                 .id("finder-widget")
                 .absolute()
@@ -1987,6 +2080,10 @@ impl Workbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|wb, _, _, cx| {
+                        cx.stop_propagation();
+                        wb.terminal_focused = false;
+                        wb.ext_search_focused = false;
+                        wb.context_menu = None;
                         if let Some(b) = &mut wb.editor {
                             b.find_focused = true;
                         }
@@ -1995,14 +2092,57 @@ impl Workbench {
                 )
                 .child(
                     div()
-                        .min_w(px(self.s(150.0)))
+                        .id("finder-input")
+                        .min_w(px(self.s(164.0)))
+                        .max_w(px(self.s(260.0)))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .cursor_text()
                         .px(px(self.s(6.0)))
                         .py(px(self.s(3.0)))
                         .rounded(px(self.s(4.0)))
                         .bg(t.input_bg)
+                        .flex()
+                        .items_center()
                         .text_size(px(self.s(12.0)))
-                        .text_color(if buf.find_query.is_empty() { t.fg_muted } else { t.fg })
-                        .child(if buf.find_query.is_empty() { "Find…".to_owned() } else { format!("{}|", buf.find_query) }),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|wb, _, _, cx| {
+                                cx.stop_propagation();
+                                wb.terminal_focused = false;
+                                wb.ext_search_focused = false;
+                                wb.context_menu = None;
+                                if let Some(b) = &mut wb.editor {
+                                    b.find_focused = true;
+                                    b.find_select_all = false;
+                                    b.find_cursor = b.find_query.len();
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(if q_empty {
+                            div()
+                                .flex()
+                                .items_center()
+                                .text_color(t.fg_muted)
+                                .when(q_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).mr(px(2.0)).bg(t.accent)))
+                                .child("Find…")
+                        } else if q_sel_all {
+                            div()
+                                .px(px(2.0))
+                                .rounded(px(2.0))
+                                .bg(t.selection)
+                                .text_color(t.fg)
+                                .child(format!("{q_before}{q_after}"))
+                        } else {
+                            div()
+                                .flex()
+                                .items_center()
+                                .text_color(t.fg)
+                                .child(q_before)
+                                .when(q_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
+                                .child(q_after)
+                        }),
                 )
                 .child(div().text_size(px(self.s(11.0))).text_color(if status == "No results" { t.diag_error } else { t.fg_muted }).child(status))
                 .child(
@@ -2016,6 +2156,7 @@ impl Workbench {
                         .text_color(if cs { t.accent } else { t.fg_muted })
                         .child("Aa")
                         .on_click(cx.listener(|wb, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(b) = &mut wb.editor {
                                 b.toggle_find_case();
                             }
@@ -2030,6 +2171,7 @@ impl Workbench {
                         .text_color(t.fg_muted)
                         .child("↑")
                         .on_click(cx.listener(|wb, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(b) = &mut wb.editor {
                                 b.find_prev();
                             }
@@ -2044,6 +2186,7 @@ impl Workbench {
                         .text_color(t.fg_muted)
                         .child("↓")
                         .on_click(cx.listener(|wb, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(b) = &mut wb.editor {
                                 b.find_next();
                             }
@@ -2058,6 +2201,7 @@ impl Workbench {
                         .text_color(t.fg_muted)
                         .child("✕")
                         .on_click(cx.listener(|wb, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(b) = &mut wb.editor {
                                 b.close_find();
                             }

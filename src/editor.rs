@@ -27,6 +27,8 @@ pub struct BufferState {
     pub find_open: bool,
     pub find_focused: bool,
     pub find_query: String,
+    pub find_cursor: usize,
+    pub find_select_all: bool,
     pub find_case_sensitive: bool,
     pub find_matches: Vec<FindMatch>,
     pub find_active: usize,
@@ -49,6 +51,8 @@ impl Default for BufferState {
             find_open: false,
             find_focused: false,
             find_query: String::new(),
+            find_cursor: 0,
+            find_select_all: false,
             find_case_sensitive: false,
             find_matches: Vec::new(),
             find_active: 0,
@@ -258,20 +262,42 @@ impl BufferState {
     pub fn open_find(&mut self) {
         self.find_open = true;
         self.find_focused = true;
+        self.find_cursor = self.find_query.len();
+        self.find_select_all = false;
         self.recompute_find_matches();
     }
 
     pub fn close_find(&mut self) {
         self.find_open = false;
         self.find_focused = false;
+        self.find_select_all = false;
     }
 
-    /// Strict key handler for the Finder: returns true when consumed so keystrokes never leak into the code buffer.
+    /// Carries an open Finder across file switches until the user explicitly closes it.
+    pub fn carry_find_from(&mut self, prev: &BufferState) {
+        self.find_open = prev.find_open;
+        self.find_focused = false;
+        self.find_query = prev.find_query.clone();
+        self.find_cursor = self.find_query.len();
+        self.find_select_all = false;
+        self.find_case_sensitive = prev.find_case_sensitive;
+        self.find_active = 0;
+        self.recompute_find_matches();
+    }
+
+    /// Strict key handler for the Finder so keystrokes never leak into the code buffer.
     pub fn find_insert_char(&mut self, ch: &str) {
         if !self.find_focused {
             return;
         }
-        self.find_query.push_str(ch);
+        if self.find_select_all {
+            self.find_query.clear();
+            self.find_cursor = 0;
+            self.find_select_all = false;
+        }
+        let pos = self.find_cursor.min(self.find_query.len());
+        self.find_query.insert_str(pos, ch);
+        self.find_cursor = pos + ch.len();
         self.find_active = 0;
         self.recompute_find_matches();
         self.jump_to_active_match();
@@ -281,10 +307,88 @@ impl BufferState {
         if !self.find_focused {
             return;
         }
-        self.find_query.pop();
+        if self.find_select_all {
+            self.find_query.clear();
+            self.find_cursor = 0;
+            self.find_select_all = false;
+        } else if self.find_cursor > 0 {
+            let cur = self.find_cursor.min(self.find_query.len());
+            let prev = prev_char_boundary(&self.find_query, cur);
+            self.find_query.drain(prev..cur);
+            self.find_cursor = prev;
+        }
         self.find_active = 0;
         self.recompute_find_matches();
         self.jump_to_active_match();
+    }
+
+    pub fn find_delete_forward(&mut self) {
+        if !self.find_focused {
+            return;
+        }
+        if self.find_select_all {
+            self.find_query.clear();
+            self.find_cursor = 0;
+            self.find_select_all = false;
+        } else if self.find_cursor < self.find_query.len() {
+            let cur = self.find_cursor;
+            let next = next_char_boundary(&self.find_query, cur);
+            self.find_query.drain(cur..next);
+        }
+        self.find_active = 0;
+        self.recompute_find_matches();
+        self.jump_to_active_match();
+    }
+
+    pub fn find_clear_word(&mut self) {
+        if !self.find_focused {
+            return;
+        }
+        if self.find_select_all {
+            self.find_query.clear();
+            self.find_cursor = 0;
+            self.find_select_all = false;
+        } else {
+            let cur = self.find_cursor.min(self.find_query.len());
+            let mut start = cur;
+            while start > 0 && self.find_query[..start].ends_with(' ') {
+                start = prev_char_boundary(&self.find_query, start);
+            }
+            while start > 0 && !self.find_query[..start].ends_with(' ') {
+                start = prev_char_boundary(&self.find_query, start);
+            }
+            self.find_query.drain(start..cur);
+            self.find_cursor = start;
+        }
+        self.find_active = 0;
+        self.recompute_find_matches();
+        self.jump_to_active_match();
+    }
+
+    pub fn find_move_cursor(&mut self, dir: isize) {
+        self.find_select_all = false;
+        if dir < 0 {
+            self.find_cursor = prev_char_boundary(&self.find_query, self.find_cursor.min(self.find_query.len()));
+        } else if dir > 0 {
+            self.find_cursor = next_char_boundary(&self.find_query, self.find_cursor.min(self.find_query.len()));
+        }
+    }
+
+    pub fn find_home(&mut self) {
+        self.find_select_all = false;
+        self.find_cursor = 0;
+    }
+
+    pub fn find_end(&mut self) {
+        self.find_select_all = false;
+        self.find_cursor = self.find_query.len();
+    }
+
+    pub fn find_select_all(&mut self) {
+        if !self.find_query.is_empty() {
+            self.find_select_all = true;
+            self.find_cursor = self.find_query.len();
+        }
     }
 
     pub fn find_next(&mut self) {
@@ -315,14 +419,48 @@ impl BufferState {
             self.find_active = 0;
             return;
         }
-        let needle = if self.find_case_sensitive { self.find_query.clone() } else { self.find_query.to_lowercase() };
+        let needle_chars: Vec<char> = if self.find_case_sensitive {
+            self.find_query.chars().collect()
+        } else {
+            self.find_query.chars().flat_map(char::to_lowercase).collect()
+        };
+        if needle_chars.is_empty() {
+            self.find_active = 0;
+            return;
+        }
         for (line_idx, line) in self.lines.iter().enumerate() {
-            let hay = if self.find_case_sensitive { line.clone() } else { line.to_lowercase() };
-            let mut start = 0;
-            while let Some(pos) = hay[start..].find(&needle) {
-                let col = start + pos;
-                self.find_matches.push(FindMatch { line: line_idx, col, len: self.find_query.len() });
-                start = col + needle.len().max(1);
+            if self.find_case_sensitive {
+                let mut start = 0;
+                while let Some(pos) = line[start..].find(&self.find_query) {
+                    let col = start + pos;
+                    self.find_matches.push(FindMatch { line: line_idx, col, len: self.find_query.len() });
+                    start = col + self.find_query.len().max(1);
+                }
+            } else {
+                // Exact byte-offset mapping even if Unicode lowercasing changes char widths.
+                let mut folded: Vec<char> = Vec::with_capacity(line.len());
+                let mut byte_starts: Vec<usize> = Vec::with_capacity(line.len());
+                let mut byte_ends: Vec<usize> = Vec::with_capacity(line.len());
+                for (bidx, ch) in line.char_indices() {
+                    let bend = bidx + ch.len_utf8();
+                    for lch in ch.to_lowercase() {
+                        folded.push(lch);
+                        byte_starts.push(bidx);
+                        byte_ends.push(bend);
+                    }
+                }
+                let nlen = needle_chars.len();
+                let mut i = 0;
+                while i + nlen <= folded.len() {
+                    if folded[i..i + nlen] == needle_chars[..] {
+                        let col = byte_starts[i];
+                        let end = byte_ends[i + nlen - 1];
+                        self.find_matches.push(FindMatch { line: line_idx, col, len: end - col });
+                        i += nlen;
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
         if self.find_active >= self.find_matches.len() {
@@ -402,5 +540,37 @@ mod tests {
         buf.toggle_find_case();
         assert_eq!(buf.find_matches.len(), 1);
         assert_eq!(buf.find_status(), "1 of 1");
+    }
+
+    #[test]
+    fn finder_carries_across_files_and_supports_editing() {
+        let mut a = BufferState::from_text(None, "fn alpha() {}\nfn beta() {}");
+        a.open_find();
+        a.find_insert_char("bet");
+        assert_eq!(a.find_matches.len(), 1);
+        // Edit cursor in the middle, backspace, retype, select-all replace
+        a.find_move_cursor(-1);
+        a.find_insert_char("a");
+        assert_eq!(a.find_query, "beat");
+        a.find_backspace();
+        assert_eq!(a.find_query, "bet");
+        a.find_end();
+        a.find_insert_char("a");
+        assert_eq!(a.find_query, "beta");
+
+        // Switch to another file while Finder is open — query persists and matches recompute!
+        let mut b = BufferState::from_text(None, "let beta = 1;\nlet BETA = 2;");
+        b.carry_find_from(&a);
+        assert!(b.find_open);
+        assert_eq!(b.find_query, "beta");
+        assert_eq!(b.find_matches.len(), 2);
+        // Re-focusing lets user edit the query again cleanly
+        b.open_find();
+        b.find_select_all();
+        b.find_insert_char("let");
+        assert_eq!(b.find_query, "let");
+        assert_eq!(b.find_matches.len(), 2);
+        b.close_find();
+        assert!(!b.find_open);
     }
 }
