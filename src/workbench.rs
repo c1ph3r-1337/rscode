@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::{
@@ -956,6 +956,10 @@ impl Workbench {
             )
             // Exact static horizontal center of the window — unaffected by sidebar or right actions!
             .when(!title.is_empty(), |hdr| {
+                let hdr_icon = self.editor.as_ref().and_then(|b| b.path.as_ref()).and_then(|p| {
+                    let name = p.file_name()?.to_string_lossy();
+                    material_icon_path(&name, false, false)
+                });
                 hdr.child(
                     div()
                         .absolute()
@@ -966,13 +970,10 @@ impl Workbench {
                         .items_center()
                         .justify_center()
                         .gap(px(self.s(6.0)))
-                        .child(
-                            div()
-                                .text_size(px(self.s(13.0)))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if is_rust { rgba(0xde7a45ff) } else { t.accent })
-                                .child(if is_rust { "⚙" } else { "●" }),
-                        )
+                        .map(|el| match hdr_icon {
+                            Some(icon_path) => el.child(gpui::img(icon_path).size(px(self.s(15.0)))),
+                            None => el.child(div().text_size(px(self.s(12.0))).text_color(if is_rust { rgba(0xde7a45ff) } else { t.accent }).child(if is_rust { "⚙" } else { "●" })),
+                        })
                         .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(title))
                         .when(!parent.is_empty(), |el| el.child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(parent)))
                         .when(!git_label.is_empty(), |el| el.child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(git_color).child(git_label))),
@@ -1063,6 +1064,36 @@ impl Workbench {
 
         let recent_folders = self.config.recent_folders.clone();
         let recent_files = self.config.recent_files.clone();
+        let has_workspace = self.workspace.is_some();
+
+        let watermark = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(self.s(10.0)))
+            .child(
+                div()
+                    .relative()
+                    .size(px(logo_sz))
+                    // 3-layer shaded ribbon (dark back, mid front, bright fold + highlight sheen) tinted to active theme.
+                    .child(gpui::svg().path("logo-back.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.38))
+                    .child(gpui::svg().path("logo-front.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.72))
+                    .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(t.accent))
+                    .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xffffff30))),
+            )
+            .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
+            .child(div().text_size(px(self.s(13.5))).text_color(t.fg_muted).child(if has_workspace { "Select any file to begin" } else { "Native GPUI Code Editor • rust-analyzer" }));
+
+        if has_workspace {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .bg(t.editor_bg)
+                .child(watermark);
+        }
 
         div()
             .flex_1()
@@ -1072,25 +1103,7 @@ impl Workbench {
             .justify_center()
             .gap(px(self.s(24.0)))
             .bg(t.editor_bg)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(self.s(8.0)))
-                    .child(
-                        div()
-                            .relative()
-                            .size(px(logo_sz))
-                            // 3-layer shaded ribbon (dark back, mid front, bright fold + highlight sheen) tinted to active theme.
-                            .child(gpui::svg().path("logo-back.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.45))
-                            .child(gpui::svg().path("logo-front.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.76))
-                            .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(t.accent))
-                            .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xffffff26))),
-                    )
-                    .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
-                    .child(div().text_size(px(self.s(14.0))).text_color(t.fg_muted).child("Native GPUI Code Editor • rust-analyzer • Kitty Terminal")),
-            )
+            .child(watermark)
             .child(
                 div()
                     .flex()
@@ -1678,14 +1691,9 @@ impl Workbench {
                         let name_color = dot_color.unwrap_or(if entry.is_dir { t.fg } else { t.fg_muted });
                         let path = entry.path.clone();
                         let is_dir = entry.is_dir;
-                        let icon = if is_dir { "▸" } else if entry.name.ends_with(".rs") { "⚙" } else if entry.name.ends_with(".json") { "{}" } else { "•" };
-                        let icon_color = if entry.name.ends_with(".rs") {
-                            rgba(0xde7a45ff)
-                        } else if entry.name.ends_with(".json") {
-                            t.syn_type
-                        } else {
-                            t.fg_muted
-                        };
+                        let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
+                        let icon_path = material_icon_path(&entry.name, is_dir, is_expanded);
+                        let fallback_icon = if is_dir { "▸" } else { "•" };
 
                         div()
                             .id(("tree-row", idx))
@@ -1715,7 +1723,10 @@ impl Workbench {
                                     .items_center()
                                     .gap(px(self.s(6.0)))
                                     .min_w_0()
-                                    .child(div().text_size(px(self.s(11.0))).text_color(icon_color).child(icon))
+                                    .map(|el| match icon_path {
+                                        Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
+                                        None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(fallback_icon)),
+                                    })
                                     .child(div().text_size(px(self.s(12.5))).text_color(name_color).child(entry.name.clone())),
                             )
                             .when_some(dot_color, |el, c| {
@@ -2061,6 +2072,94 @@ impl Workbench {
                 .child(card),
         )
     }
+}
+
+fn material_icons_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        for parent in [home.join(".rscode/extensions"), home.join(".vscode/extensions")] {
+            let Ok(entries) = std::fs::read_dir(parent) else { continue };
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("pkief.material-icon-theme-"))
+                        && p.join("icons").is_dir()
+                })
+                .collect();
+            found.sort();
+            if let Some(best) = found.pop() {
+                return Some(best.join("icons"));
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+fn material_icon_path(name: &str, is_dir: bool, expanded: bool) -> Option<PathBuf> {
+    let dir = material_icons_dir()?;
+    let lower = name.to_lowercase();
+    let icon_name = if is_dir {
+        match (lower.as_str(), expanded) {
+            ("src", true) => "folder-src-open",
+            ("src", false) => "folder-src",
+            (".vscode", true) => "folder-vscode-open",
+            (".vscode", false) => "folder-vscode",
+            (_, true) => {
+                let custom = dir.join(format!("folder-{lower}-open.svg"));
+                if custom.is_file() {
+                    return Some(custom);
+                }
+                "folder-open"
+            }
+            (_, false) => {
+                let custom = dir.join(format!("folder-{lower}.svg"));
+                if custom.is_file() {
+                    return Some(custom);
+                }
+                "folder"
+            }
+        }
+    } else if lower == ".gitignore" || lower == ".gitattributes" || lower == ".gitmodules" {
+        "git"
+    } else if lower == "cargo.toml" {
+        "toml"
+    } else if lower == "cargo.lock" {
+        "lock"
+    } else if let Some((_, ext)) = lower.rsplit_once('.') {
+        match ext {
+            "rs" => "rust",
+            "json" | "jsonc" => "json",
+            "toml" => "toml",
+            "md" | "markdown" => "markdown",
+            "py" => "python",
+            "js" | "mjs" | "cjs" => "javascript",
+            "ts" | "mts" => "typescript",
+            "c" | "h" => "c",
+            "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+            "html" | "htm" => "html",
+            "css" | "scss" => "css",
+            "sh" | "bash" | "zsh" => "console",
+            "yaml" | "yml" => "yaml",
+            "lock" => "lock",
+            "ini" | "conf" | "cfg" => "settings",
+            _ => {
+                let custom = dir.join(format!("{ext}.svg"));
+                if custom.is_file() {
+                    return Some(custom);
+                }
+                "file"
+            }
+        }
+    } else {
+        "file"
+    };
+    let path = dir.join(format!("{icon_name}.svg"));
+    path.is_file().then_some(path)
 }
 
 fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
