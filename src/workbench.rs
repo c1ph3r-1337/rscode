@@ -1005,6 +1005,14 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if ctrl && key == "," {
+            self.overlay = OverlayMode::CommandPalette;
+            self.overlay_query = "Toggle".into();
+            self.overlay_index = 0;
+            self.overlay_scroll = 0;
+            cx.notify();
+            return;
+        }
         if ctrl && !shift && key.eq_ignore_ascii_case("s") {
             self.last_edit_at = None;
             if self.try_save_editor(cx) {
@@ -1651,6 +1659,11 @@ impl Workbench {
                 self.config.save();
                 self.status_toast = Some(if self.config.auto_save { "Auto Save: On" } else { "Auto Save: Off" }.into());
             }
+            "toggle_inlay_hints" => {
+                self.config.inlay_hints = !self.config.inlay_hints;
+                self.config.save();
+                self.status_toast = Some(if self.config.inlay_hints { "Inlay Hints: On" } else { "Inlay Hints: Off" }.into());
+            }
             "toggle_sticky" => {
                 self.config.sticky_scroll = !self.config.sticky_scroll;
                 self.config.save();
@@ -1711,6 +1724,7 @@ impl Workbench {
             ("Editor: Find in File (Ctrl+F)".into(), "find".into()),
             ("View: Toggle Sidebar (Ctrl+B)".into(), "toggle_sidebar".into()),
             ("File: Toggle Auto Save".into(), "toggle_auto_save".into()),
+            ("Editor: Toggle Inlay Hints".into(), "toggle_inlay_hints".into()),
             ("View: Toggle Sticky Scroll".into(), "toggle_sticky".into()),
             ("View: Zoom In (Ctrl+Shift+=)".into(), "zoom_in".into()),
             ("View: Zoom Out (Ctrl+Shift+-)".into(), "zoom_out".into()),
@@ -2388,11 +2402,21 @@ impl Workbench {
             } else {
                 None
             };
-            let mut line_hints: Vec<(usize, String)> = hints_by_line
+            let mut line_hints: Vec<(usize, String, String)> = hints_by_line
                 .get(&line_idx)
-                .map(|hs| hs.iter().map(|h| (h.col.min(line.len()), h.label.clone())).collect())
+                .map(|hs| {
+                    hs.iter()
+                        .map(|h| {
+                            let (ec, ins) = match &h.text_edit {
+                                Some((_, c, txt)) => ((*c).min(line.len()), txt.clone()),
+                                None => (h.col.min(line.len()), h.label.clone()),
+                            };
+                            (h.col.min(line.len()), h.label.clone(), format!("{ec}\0{ins}"))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
-            line_hints.sort_by_key(|(c, _)| *c);
+            line_hints.sort_by_key(|(c, _, _)| *c);
             let ghost_col = if ghost_suffix.is_some() { Some(buf.cursor_col.min(line.len())) } else { None };
             let ghost_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.45 };
             let hint_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.85 };
@@ -2403,6 +2427,7 @@ impl Workbench {
             let mut hl_ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
             let mut text_runs: Vec<TextRun> = Vec::new();
             let mut synthetic_spans: Vec<(usize, usize)> = Vec::new(); // (visual_start, visual_end)
+            let mut hint_click_spans: Vec<(usize, usize, usize, String)> = Vec::new(); // (vis_start, vis_end, src_col, insert_text)
             let font_normal = Font {
                 family: SharedString::from(self.config.font_family.clone()),
                 style: FontStyle::Normal,
@@ -2459,10 +2484,16 @@ impl Workbench {
                 while tok_pos < text.len() {
                     // Flush any inlay hints or ghost completion right at `src_pos`.
                     while hint_i < line_hints.len() && line_hints[hint_i].0 <= src_pos {
-                        let lbl = &line_hints[hint_i].1;
+                        let (_, lbl, edit_meta) = &line_hints[hint_i];
                         let s0 = visual_text.len();
                         push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, lbl, hint_color, false, hint_bg);
-                        synthetic_spans.push((s0, visual_text.len()));
+                        let e0 = visual_text.len();
+                        synthetic_spans.push((s0, e0));
+                        if let Some((col_s, ins)) = edit_meta.split_once('\0')
+                            && let Ok(ec) = col_s.parse::<usize>()
+                        {
+                            hint_click_spans.push((s0, e0, ec, ins.to_owned()));
+                        }
                         hint_i += 1;
                     }
                     if !ghost_done
@@ -2507,10 +2538,16 @@ impl Workbench {
             }
             // Trailing hints / ghost completion at end of line.
             while hint_i < line_hints.len() {
-                let lbl = &line_hints[hint_i].1;
+                let (_, lbl, edit_meta) = &line_hints[hint_i];
                 let s0 = visual_text.len();
                 push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, lbl, hint_color, false, hint_bg);
-                synthetic_spans.push((s0, visual_text.len()));
+                let e0 = visual_text.len();
+                synthetic_spans.push((s0, e0));
+                if let Some((col_s, ins)) = edit_meta.split_once('\0')
+                    && let Ok(ec) = col_s.parse::<usize>()
+                {
+                    hint_click_spans.push((s0, e0, ec, ins.to_owned()));
+                }
                 hint_i += 1;
             }
             if is_cursor_line && caret_visual_idx.is_none() {
@@ -2600,6 +2637,7 @@ impl Workbench {
             let click_visual_text = visual_text;
             let click_text_runs = text_runs;
             let click_syn_spans = synthetic_spans;
+            let click_hint_spans = hint_click_spans;
             rows = rows.child(
                 div()
                     .id(("ed-line", line_idx))
@@ -2612,10 +2650,11 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(move |wb, ev: &MouseDownEvent, window, cx| {
                             let rel_x = f32::from(ev.position.x) - click_code_left;
+                            let mut inserted_hint = false;
                             if let Some(b) = &mut wb.editor {
                                 b.find_focused = false;
                                 b.cursor_line = line_idx;
-                                let src_col = if rel_x <= 0.0 || click_visual_text.is_empty() {
+                                let vis_idx = if rel_x <= 0.0 || click_visual_text.is_empty() {
                                     0
                                 } else {
                                     let sl = window.text_system().shape_line(
@@ -2624,7 +2663,27 @@ impl Workbench {
                                         &click_text_runs,
                                         None,
                                     );
-                                    let vis_idx = sl.closest_index_for_x(px(rel_x)).min(click_visual_text.len());
+                                    sl.closest_index_for_x(px(rel_x)).min(click_visual_text.len())
+                                };
+                                // Double-click directly on a gray inlay hint (`: i32`, `: u32`, etc.) to permanently insert it!
+                                if ev.click_count >= 2
+                                    && let Some((_, _, hcol, htext)) = click_hint_spans
+                                        .iter()
+                                        .find(|(s, e, _, _)| vis_idx >= *s && vis_idx <= *e)
+                                {
+                                    let target_col = (*hcol).min(b.lines[line_idx].len());
+                                    if b.lines[line_idx].is_char_boundary(target_col) {
+                                        b.snapshot_undo();
+                                        b.lines[line_idx].insert_str(target_col, htext);
+                                        b.cursor_col = target_col + htext.len();
+                                        b.dirty = true;
+                                        b.inlay_hints.retain(|ih| !(ih.line == line_idx && ih.col == *hcol));
+                                        b.refresh_derived();
+                                        wb.status_toast = Some(format!("Inserted \"{htext}\""));
+                                        inserted_hint = true;
+                                    }
+                                }
+                                if !inserted_hint {
                                     let mut removed = 0usize;
                                     for &(s, e) in &click_syn_spans {
                                         if vis_idx >= e {
@@ -2633,10 +2692,13 @@ impl Workbench {
                                             removed += vis_idx - s;
                                         }
                                     }
-                                    vis_idx.saturating_sub(removed).min(b.lines[line_idx].len())
-                                };
-                                b.cursor_col = src_col;
-                                b.clamp_cursor();
+                                    b.cursor_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
+                                    b.clamp_cursor();
+                                }
+                            }
+                            if inserted_hint {
+                                wb.last_edit_at = Some(Instant::now());
+                                wb.notify_lsp_change();
                             }
                             wb.completions.clear();
                             wb.completion_index = 0;
@@ -4158,24 +4220,6 @@ fn measure_text_x(window: &Window, font_family: &str, font_sz: f32, text: &str) 
         x += ts.advance(fid, px(font_sz), ch).map(|s| f32::from(s.width)).unwrap_or(font_sz * 0.56);
     }
     x
-}
-
-fn col_from_x(window: &Window, font_family: &str, font_sz: f32, line: &str, rel_x: f32) -> usize {
-    if rel_x <= 0.0 {
-        return 0;
-    }
-    let ts = window.text_system();
-    let f = gpui::font(SharedString::from(font_family.to_owned()));
-    let fid = ts.resolve_font(&f);
-    let mut x = 0.0f32;
-    for (bidx, ch) in line.char_indices() {
-        let adv = ts.advance(fid, px(font_sz), ch).map(|s| f32::from(s.width)).unwrap_or(font_sz * 0.56);
-        if rel_x < x + adv * 0.5 {
-            return bidx;
-        }
-        x += adv;
-    }
-    line.len()
 }
 
 fn increment_file_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {

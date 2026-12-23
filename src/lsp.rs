@@ -42,6 +42,7 @@ pub struct InlayHint {
     pub line: usize,
     pub col: usize,
     pub label: String,
+    pub text_edit: Option<(usize, usize, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -504,10 +505,20 @@ fn handle_message(
                         Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect::<String>(),
                         _ => return None,
                     };
+                    let text_edit = h
+                        .get("textEdits")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|te| {
+                            let start = te.get("range")?.get("start")?;
+                            let new_text = te.get("newText")?.as_str()?.to_owned();
+                            Some((start["line"].as_u64()? as usize, start["character"].as_u64()? as usize, new_text))
+                        });
                     Some(InlayHint {
                         line: pos["line"].as_u64()? as usize,
                         col: pos["character"].as_u64()? as usize,
                         label,
+                        text_edit,
                     })
                 })
                 .collect();
