@@ -170,6 +170,7 @@ pub struct LspClient {
     version_map: Mutex<HashMap<String, i32>>,
     pub root: PathBuf,
     initialized: Arc<Mutex<bool>>,
+    pending_after_init: Arc<Mutex<Vec<Value>>>,
 }
 
 impl LspClient {
@@ -188,6 +189,7 @@ impl LspClient {
         let (tx, rx) = mpsc::channel();
         let pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>> = Arc::new(Mutex::new(HashMap::new()));
         let initialized = Arc::new(Mutex::new(false));
+        let pending_after_init: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let _ = tx.send(LspEvent::Status(LspStatus::Starting));
 
@@ -195,11 +197,12 @@ impl LspClient {
         let pending_reader = pending.clone();
         let stdin_reader = stdin.clone();
         let init_flag = initialized.clone();
+        let queued_reader = pending_after_init.clone();
         let legend_reader = token_legend.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Some(msg) = read_lsp_message(&mut reader) {
-                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag, &legend_reader);
+                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag, &queued_reader, &legend_reader);
             }
             let _ = tx_reader.send(LspEvent::Status(LspStatus::Error("exited".into())));
         });
@@ -214,6 +217,7 @@ impl LspClient {
             version_map: Mutex::new(HashMap::new()),
             root: root.to_path_buf(),
             initialized,
+            pending_after_init,
         };
         client.send_initialize();
         Ok(client)
@@ -230,6 +234,12 @@ impl LspClient {
     }
 
     fn send_json(&self, val: &Value) {
+        // Strictly uphold LSP lifecycle: NEVER send notifications like `didOpen` before `initialized`!
+        let method = val.get("method").and_then(Value::as_str);
+        if method != Some("initialize") && !*self.initialized.lock().unwrap() {
+            self.pending_after_init.lock().unwrap().push(val.clone());
+            return;
+        }
         if let Ok(mut w) = self.stdin.lock() {
             let _ = write_lsp_message(&mut *w, val);
         }
@@ -445,6 +455,7 @@ fn handle_message(
     pending: &Arc<Mutex<HashMap<i64, (PendingKind, String)>>>,
     stdin: &Arc<Mutex<ChildStdin>>,
     init_flag: &Arc<Mutex<bool>>,
+    pending_after_init: &Arc<Mutex<Vec<Value>>>,
     legend: &Arc<Mutex<Vec<String>>>,
 ) {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
@@ -527,11 +538,17 @@ fn handle_message(
             if let Some(types) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"].as_array() {
                 *legend.lock().unwrap() = types.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
-            *init_flag.lock().unwrap() = true;
             if let Ok(mut w) = stdin.lock() {
+                // MUST send `initialized` BEFORE flushing any queued `didOpen` / `didChange`!
                 let _ = write_lsp_message(&mut *w, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+                let queued = std::mem::take(&mut *pending_after_init.lock().unwrap());
+                for item in queued {
+                    let _ = write_lsp_message(&mut *w, &item);
+                }
             }
+            *init_flag.lock().unwrap() = true;
             let _ = tx.send(LspEvent::Status(LspStatus::Ready));
+            let _ = tx.send(LspEvent::RefreshHints);
         }
         PendingKind::SemanticTokens => {
             let legend = legend.lock().unwrap();
