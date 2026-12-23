@@ -57,6 +57,12 @@ struct ExplorerContextMenu {
 }
 
 #[derive(Clone, Debug)]
+struct EditorContextMenu {
+    pos_x: f32,
+    pos_y: f32,
+}
+
+#[derive(Clone, Debug)]
 struct FileClipboard {
     path: PathBuf,
     is_cut: bool,
@@ -130,6 +136,8 @@ pub struct Workbench {
     rename_name: String,
     selected_tree_path: Option<PathBuf>,
     context_menu: Option<ExplorerContextMenu>,
+    editor_ctx_menu: Option<EditorContextMenu>,
+    selecting: bool,
     file_clipboard: Option<FileClipboard>,
     cursor_blink_on: bool,
     cursor_blink_at: Instant,
@@ -199,6 +207,8 @@ impl Workbench {
             rename_name: String::new(),
             selected_tree_path: None,
             context_menu: None,
+            editor_ctx_menu: None,
+            selecting: false,
             file_clipboard: None,
             cursor_blink_on: true,
             cursor_blink_at: Instant::now(),
@@ -1161,9 +1171,10 @@ impl Workbench {
         self.cursor_blink_on = true;
         self.cursor_blink_at = Instant::now();
 
-        // 2a. Dismiss Explorer context menu on Escape.
-        if self.context_menu.is_some() && key == "escape" {
+        // 2a. Dismiss Explorer / Editor context menu on Escape.
+        if (self.context_menu.is_some() || self.editor_ctx_menu.is_some()) && key == "escape" {
             self.context_menu = None;
+            self.editor_ctx_menu = None;
             cx.notify();
             return;
         }
@@ -1494,6 +1505,68 @@ impl Workbench {
         }
         if ctrl && key.eq_ignore_ascii_case("z") {
             buf.undo();
+            buf.clear_selection();
+            self.notify_lsp_change();
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("a") {
+            buf.select_all();
+            self.completions.clear();
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("c") {
+            let text = buf
+                .selected_text()
+                .unwrap_or_else(|| format!("{}\n", buf.lines[buf.cursor_line]));
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_toast = Some("Copied".into());
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("x") {
+            let text = if let Some(sel) = buf.selected_text() {
+                buf.delete_selection();
+                sel
+            } else {
+                buf.snapshot_undo();
+                let line = buf.lines.remove(buf.cursor_line);
+                if buf.lines.is_empty() {
+                    buf.lines.push(String::new());
+                }
+                buf.cursor_line = buf.cursor_line.min(buf.lines.len().saturating_sub(1));
+                buf.cursor_col = 0;
+                buf.dirty = true;
+                buf.refresh_derived();
+                format!("{line}\n")
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.last_edit_at = Some(Instant::now());
+            self.notify_lsp_change();
+            self.status_toast = Some("Cut".into());
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("v") {
+            if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                buf.insert_text(&clip);
+                self.last_edit_at = Some(Instant::now());
+                self.notify_lsp_change();
+            }
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key == "/" {
+            buf.toggle_comment_selection();
+            self.last_edit_at = Some(Instant::now());
+            self.notify_lsp_change();
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("d") {
+            buf.duplicate_selection_or_line();
+            self.last_edit_at = Some(Instant::now());
             self.notify_lsp_change();
             cx.notify();
             return;
@@ -1593,26 +1666,78 @@ impl Workbench {
         let mut moved_away = false;
         match key {
             "up" => {
-                buf.move_cursor(-1, 0);
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                    buf.move_cursor(-1, 0);
+                } else {
+                    buf.clear_selection();
+                    buf.move_cursor(-1, 0);
+                }
                 moved_away = true;
             }
             "down" => {
-                buf.move_cursor(1, 0);
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                    buf.move_cursor(1, 0);
+                } else {
+                    buf.clear_selection();
+                    buf.move_cursor(1, 0);
+                }
                 moved_away = true;
             }
             "left" => {
-                buf.move_cursor(0, -1);
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                    buf.move_cursor(0, -1);
+                } else if let Some(((sl, sc), _)) = buf.selection_range() {
+                    buf.cursor_line = sl;
+                    buf.cursor_col = sc;
+                    buf.clear_selection();
+                } else {
+                    buf.move_cursor(0, -1);
+                }
                 moved_away = true;
             }
             "right" => {
-                buf.move_cursor(0, 1);
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                    buf.move_cursor(0, 1);
+                } else if let Some((_, (el, ec))) = buf.selection_range() {
+                    buf.cursor_line = el;
+                    buf.cursor_col = ec;
+                    buf.clear_selection();
+                } else {
+                    buf.move_cursor(0, 1);
+                }
                 moved_away = true;
             }
             "home" => {
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                } else {
+                    buf.clear_selection();
+                }
                 buf.cursor_col = 0;
                 moved_away = true;
             }
             "end" => {
+                if shift {
+                    if buf.sel_anchor.is_none() {
+                        buf.sel_anchor = Some((buf.cursor_line, buf.cursor_col));
+                    }
+                } else {
+                    buf.clear_selection();
+                }
                 buf.cursor_col = buf.lines[buf.cursor_line].len();
                 moved_away = true;
             }
@@ -1626,6 +1751,14 @@ impl Workbench {
             }
             "delete" => {
                 buf.delete_forward();
+                edited = true;
+            }
+            "tab" if shift => {
+                buf.indent_selection(true);
+                edited = true;
+            }
+            "tab" if buf.selection_range().is_some() => {
+                buf.indent_selection(false);
                 edited = true;
             }
             "tab" => {
@@ -2421,7 +2554,46 @@ impl Workbench {
             let line_sem = sem_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
             let mut bdepth = bracket_depths.get(line_idx).copied().unwrap_or(0);
             let tokens = Self::colorize_brackets(self.render_line_tokens(line, line_sem), &mut bdepth);
-            let highlighted_tokens = Self::highlight_find_matches(tokens, line_find_spans, t.find_match, find_active_bg);
+            let mut highlighted_tokens = Self::highlight_find_matches(tokens, line_find_spans, t.find_match, find_active_bg);
+            // Overlay selection highlight (`t.selection`) on top of syntax/find highlights.
+            if let Some(((sl, sc), (el, ec))) = buf.selection_range()
+                && line_idx >= sl
+                && line_idx <= el
+            {
+                let sel_s = if line_idx == sl { sc } else { 0 };
+                let sel_e = if line_idx == el { ec } else { line.len() };
+                if sel_e > sel_s {
+                    let mut out = Vec::with_capacity(highlighted_tokens.len() + 2);
+                    let mut bp = 0usize;
+                    for (txt, col, it, bg) in highlighted_tokens {
+                        let te = bp + txt.len();
+                        let mut cur = bp;
+                        if sel_s < te && sel_e > cur {
+                            let ov_s = sel_s.max(cur);
+                            let ov_e = sel_e.min(te);
+                            if ov_s > cur {
+                                let (a, b) = (cur - bp, ov_s - bp);
+                                if txt.is_char_boundary(a) && txt.is_char_boundary(b) {
+                                    out.push((txt[a..b].to_owned(), col, it, bg));
+                                }
+                            }
+                            let (a, b) = (ov_s - bp, ov_e - bp);
+                            if txt.is_char_boundary(a) && txt.is_char_boundary(b) && b > a {
+                                out.push((txt[a..b].to_owned(), col, it, Some(t.selection)));
+                            }
+                            cur = ov_e;
+                        }
+                        if cur < te {
+                            let a = cur - bp;
+                            if txt.is_char_boundary(a) {
+                                out.push((txt[a..].to_owned(), col, it, bg));
+                            }
+                        }
+                        bp = te;
+                    }
+                    highlighted_tokens = out;
+                }
+            }
             let mut code_row = div()
                 .relative()
                 .flex()
@@ -2738,6 +2910,9 @@ impl Workbench {
             let click_text_runs = text_runs;
             let click_syn_spans = synthetic_spans;
             let click_hint_spans = hint_click_spans;
+            let move_visual_text = click_visual_text.clone();
+            let move_text_runs = click_text_runs.clone();
+            let move_syn_spans = click_syn_spans.clone();
             rows = rows.child(
                 div()
                     .id(("ed-line", line_idx))
@@ -2746,6 +2921,49 @@ impl Workbench {
                     .h(px(line_h))
                     .flex()
                     .items_center()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            wb.context_menu = None;
+                            wb.editor_ctx_menu = Some(EditorContextMenu {
+                                pos_x: f32::from(ev.position.x),
+                                pos_y: f32::from(ev.position.y),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, window, cx| {
+                        if !wb.selecting {
+                            return;
+                        }
+                        let rel_x = f32::from(ev.position.x) - click_code_left;
+                        if let Some(b) = &mut wb.editor {
+                            let vis_idx = if rel_x <= 0.0 || move_visual_text.is_empty() {
+                                0
+                            } else {
+                                let sl = window.text_system().shape_line(
+                                    SharedString::from(move_visual_text.clone()),
+                                    px(font_sz),
+                                    &move_text_runs,
+                                    None,
+                                );
+                                sl.closest_index_for_x(px(rel_x)).min(move_visual_text.len())
+                            };
+                            let mut removed = 0usize;
+                            for &(s, e) in &move_syn_spans {
+                                if vis_idx >= e {
+                                    removed += e - s;
+                                } else if vis_idx > s {
+                                    removed += vis_idx - s;
+                                }
+                            }
+                            b.cursor_line = line_idx;
+                            b.cursor_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
+                            b.clamp_cursor();
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |wb, ev: &MouseDownEvent, window, cx| {
@@ -2776,6 +2994,7 @@ impl Workbench {
                                         b.snapshot_undo();
                                         b.lines[line_idx].insert_str(target_col, htext);
                                         b.cursor_col = target_col + htext.len();
+                                        b.clear_selection();
                                         b.dirty = true;
                                         b.inlay_hints.retain(|ih| !(ih.line == line_idx && ih.col == *hcol));
                                         b.refresh_derived();
@@ -2792,19 +3011,41 @@ impl Workbench {
                                             removed += vis_idx - s;
                                         }
                                     }
-                                    b.cursor_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
-                                    b.clamp_cursor();
+                                    let src_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
+                                    if ev.click_count >= 3 {
+                                        b.select_line(line_idx);
+                                        wb.selecting = false;
+                                    } else if ev.click_count == 2 {
+                                        b.cursor_col = src_col;
+                                        b.clamp_cursor();
+                                        b.select_word_at(line_idx, b.cursor_col);
+                                        wb.selecting = false;
+                                    } else if ev.modifiers.shift {
+                                        if b.sel_anchor.is_none() {
+                                            b.sel_anchor = Some((b.cursor_line, b.cursor_col));
+                                        }
+                                        b.cursor_col = src_col;
+                                        b.clamp_cursor();
+                                        wb.selecting = true;
+                                    } else {
+                                        b.cursor_col = src_col;
+                                        b.clamp_cursor();
+                                        b.sel_anchor = Some((line_idx, b.cursor_col));
+                                        wb.selecting = true;
+                                    }
                                 }
                             }
                             if inserted_hint {
                                 wb.last_edit_at = Some(Instant::now());
                                 wb.notify_lsp_change();
+                                wb.selecting = false;
                             }
                             wb.completions.clear();
                             wb.completion_index = 0;
                             wb.terminal_focused = false;
                             wb.output_focused = false;
                             wb.context_menu = None;
+                            wb.editor_ctx_menu = None;
                             wb.cursor_blink_on = true;
                             wb.cursor_blink_at = Instant::now();
                             cx.notify();
@@ -4364,6 +4605,241 @@ impl Workbench {
                 .into_any_element(),
         )
     }
+
+    fn render_editor_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.editor_ctx_menu.clone()?;
+        let t = &self.theme;
+        let has_sel = self.editor.as_ref().is_some_and(|b| b.selection_range().is_some());
+
+        #[derive(Clone, Copy)]
+        enum EdAction {
+            Cut,
+            Copy,
+            Paste,
+            ToggleComment,
+            Indent,
+            Outdent,
+            Duplicate,
+            Uppercase,
+            Lowercase,
+            FindSel,
+            DeleteSel,
+            SelectAll,
+            Sep,
+        }
+
+        let items: Vec<(&'static str, &'static str, bool, EdAction)> = vec![
+            ("Cut", "Ctrl+X", true, EdAction::Cut),
+            ("Copy", "Ctrl+C", true, EdAction::Copy),
+            ("Paste", "Ctrl+V", true, EdAction::Paste),
+            ("", "", false, EdAction::Sep),
+            ("Toggle Line Comment", "Ctrl+/", true, EdAction::ToggleComment),
+            ("Indent Lines", "Tab", true, EdAction::Indent),
+            ("Outdent Lines", "Shift+Tab", true, EdAction::Outdent),
+            ("Duplicate", "Ctrl+D", true, EdAction::Duplicate),
+            ("", "", false, EdAction::Sep),
+            ("UPPERCASE", "", has_sel, EdAction::Uppercase),
+            ("lowercase", "", has_sel, EdAction::Lowercase),
+            ("Find Selection", "Ctrl+F", has_sel, EdAction::FindSel),
+            ("Delete Selection", "Del", has_sel, EdAction::DeleteSel),
+            ("", "", false, EdAction::Sep),
+            ("Select All", "Ctrl+A", true, EdAction::SelectAll),
+        ];
+
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let menu_w = self.s(226.0);
+        let est_h = items
+            .iter()
+            .map(|(_, _, _, a)| if matches!(a, EdAction::Sep) { self.s(9.0) } else { self.s(26.0) })
+            .sum::<f32>()
+            + self.s(12.0);
+        let left = menu.pos_x.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let top = menu.pos_y.min((vp_h - est_h - 8.0).max(8.0)).max(8.0);
+
+        let card = div()
+            .id("editor-ctx-card")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .p(px(self.s(5.0)))
+            .rounded(px(self.s(8.0)))
+            .bg(t.elevated_bg)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x00000088).into(),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .children(items.into_iter().enumerate().map(|(i, (label, shortcut, enabled, action))| {
+                if matches!(action, EdAction::Sep) {
+                    return div()
+                        .id(("ectx-sep", i))
+                        .my(px(self.s(4.0)))
+                        .mx(px(self.s(8.0)))
+                        .h(px(1.0))
+                        .bg(t.list_hover)
+                        .into_any_element();
+                }
+                let is_del = matches!(action, EdAction::DeleteSel);
+                div()
+                    .id(("ectx-item", i))
+                    .h(px(self.s(26.0)))
+                    .px(px(self.s(10.0)))
+                    .rounded(px(self.s(5.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(enabled, |el| el.cursor_pointer().hover(|d| d.bg(t.list_hover)))
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .child(
+                        div()
+                            .text_size(px(self.s(12.0)))
+                            .text_color(if is_del && enabled { t.diag_error } else if enabled { t.fg } else { t.fg_muted })
+                            .child(label),
+                    )
+                    .when(!shortcut.is_empty(), |el| {
+                        el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(shortcut))
+                    })
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.editor_ctx_menu = None;
+                            let mut edited = false;
+                            match action {
+                                EdAction::Cut => {
+                                    if let Some(b) = &mut wb.editor {
+                                        let txt = if let Some(sel) = b.selected_text() {
+                                            b.delete_selection();
+                                            sel
+                                        } else {
+                                            b.snapshot_undo();
+                                            let line = b.lines.remove(b.cursor_line);
+                                            if b.lines.is_empty() {
+                                                b.lines.push(String::new());
+                                            }
+                                            b.cursor_line = b.cursor_line.min(b.lines.len().saturating_sub(1));
+                                            b.cursor_col = 0;
+                                            b.dirty = true;
+                                            b.refresh_derived();
+                                            format!("{line}\n")
+                                        };
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Copy => {
+                                    if let Some(b) = &wb.editor {
+                                        let txt = b.selected_text().unwrap_or_else(|| format!("{}\n", b.lines[b.cursor_line]));
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        wb.status_toast = Some("Copied".into());
+                                    }
+                                }
+                                EdAction::Paste => {
+                                    if let (Some(b), Some(clip)) = (&mut wb.editor, cx.read_from_clipboard().and_then(|c| c.text())) {
+                                        b.insert_text(&clip);
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::ToggleComment => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.toggle_comment_selection();
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Indent => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.indent_selection(false);
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Outdent => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.indent_selection(true);
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Duplicate => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.duplicate_selection_or_line();
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Uppercase => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.transform_selection(|s| s.to_uppercase());
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::Lowercase => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.transform_selection(|s| s.to_lowercase());
+                                        edited = true;
+                                    }
+                                }
+                                EdAction::FindSel => {
+                                    if let Some(b) = &mut wb.editor
+                                        && let Some(sel) = b.selected_text()
+                                    {
+                                        b.find_query = sel;
+                                        b.find_cursor = b.find_query.len();
+                                        b.open_find();
+                                    }
+                                }
+                                EdAction::DeleteSel => {
+                                    if let Some(b) = &mut wb.editor {
+                                        edited = b.delete_selection();
+                                    }
+                                }
+                                EdAction::SelectAll => {
+                                    if let Some(b) = &mut wb.editor {
+                                        b.select_all();
+                                    }
+                                }
+                                EdAction::Sep => {}
+                            }
+                            if edited {
+                                wb.last_edit_at = Some(Instant::now());
+                                wb.notify_lsp_change();
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .into_any_element()
+            }));
+
+        Some(
+            div()
+                .id("editor-ctx-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|wb, _, _, cx| {
+                        wb.editor_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|wb, _, _, cx| {
+                        wb.editor_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
 }
 
 fn sh_quote(s: &str) -> String {
@@ -4793,9 +5269,22 @@ impl Render for Workbench {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|wb, _: &MouseUpEvent, _, cx| {
+                    let mut changed = false;
                     if wb.resizing_sidebar {
                         wb.resizing_sidebar = false;
                         wb.config.save();
+                        changed = true;
+                    }
+                    if wb.selecting {
+                        wb.selecting = false;
+                        if let Some(b) = &mut wb.editor
+                            && b.sel_anchor == Some((b.cursor_line, b.cursor_col))
+                        {
+                            b.sel_anchor = None;
+                        }
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -4805,5 +5294,6 @@ impl Render for Workbench {
             .children(self.render_window_title())
             .children(self.render_overlay(window, cx))
             .children(self.render_context_menu(window, cx))
+            .children(self.render_editor_context_menu(window, cx))
     }
 }

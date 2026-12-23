@@ -16,6 +16,8 @@ pub struct BufferState {
     pub lines: Vec<String>,
     pub cursor_line: usize,
     pub cursor_col: usize,
+    /// Optional selection anchor `(line, byte_col)`. When `Some(a)` and `a != (cursor_line, cursor_col)`, text is selected.
+    pub sel_anchor: Option<(usize, usize)>,
     pub scroll_line: f32,
     pub dirty: bool,
     pub undo: Vec<(Vec<String>, usize, usize)>,
@@ -41,6 +43,7 @@ impl Default for BufferState {
             lines: vec![String::new()],
             cursor_line: 0,
             cursor_col: 0,
+            sel_anchor: None,
             scroll_line: 0.0,
             dirty: false,
             undo: Vec::new(),
@@ -122,11 +125,257 @@ impl BufferState {
         self.recompute_find_matches();
     }
 
-    pub fn insert_text(&mut self, text: &str) {
+    /// Returns normalized `((start_line, start_col), (end_line, end_col))` when a non-empty selection is active.
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.sel_anchor?;
+        let b = (self.cursor_line, self.cursor_col);
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((sl, sc), (el, ec)) = self.selection_range()?;
+        if sl >= self.lines.len() || el >= self.lines.len() {
+            return None;
+        }
+        if sl == el {
+            let line = &self.lines[sl];
+            let a = sc.min(line.len());
+            let b = ec.min(line.len());
+            if line.is_char_boundary(a) && line.is_char_boundary(b) && b > a {
+                return Some(line[a..b].to_owned());
+            }
+            return None;
+        }
+        let mut out = String::new();
+        let first = &self.lines[sl];
+        let fa = sc.min(first.len());
+        if first.is_char_boundary(fa) {
+            out.push_str(&first[fa..]);
+        }
+        for li in (sl + 1)..el {
+            out.push('\n');
+            out.push_str(&self.lines[li]);
+        }
+        out.push('\n');
+        let last = &self.lines[el];
+        let eb = ec.min(last.len());
+        if last.is_char_boundary(eb) {
+            out.push_str(&last[..eb]);
+        }
+        Some(out)
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.sel_anchor = Some((0, 0));
+        self.cursor_line = self.lines.len().saturating_sub(1);
+        self.cursor_col = self.lines[self.cursor_line].len();
+    }
+
+    pub fn select_word_at(&mut self, line_idx: usize, col: usize) {
+        if line_idx >= self.lines.len() {
+            return;
+        }
+        let line = &self.lines[line_idx];
+        let c = col.min(line.len());
+        let bytes = line.as_bytes();
+        let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut start = c;
+        let mut end = c;
+        while start > 0 && is_word(bytes[start - 1]) {
+            start -= 1;
+        }
+        while end < bytes.len() && is_word(bytes[end]) {
+            end += 1;
+        }
+        if end > start {
+            self.sel_anchor = Some((line_idx, start));
+            self.cursor_line = line_idx;
+            self.cursor_col = end;
+        }
+    }
+
+    pub fn select_line(&mut self, line_idx: usize) {
+        if line_idx >= self.lines.len() {
+            return;
+        }
+        self.sel_anchor = Some((line_idx, 0));
+        if line_idx + 1 < self.lines.len() {
+            self.cursor_line = line_idx + 1;
+            self.cursor_col = 0;
+        } else {
+            self.cursor_line = line_idx;
+            self.cursor_col = self.lines[line_idx].len();
+        }
+    }
+
+    /// Deletes the active selection without pushing a second undo entry. Returns true if anything was deleted.
+    fn delete_selection_raw(&mut self) -> bool {
+        let Some(((sl, sc), (el, ec))) = self.selection_range() else {
+            self.sel_anchor = None;
+            return false;
+        };
+        if sl == el {
+            let line = &mut self.lines[sl];
+            let a = sc.min(line.len());
+            let b = ec.min(line.len());
+            if line.is_char_boundary(a) && line.is_char_boundary(b) {
+                line.replace_range(a..b, "");
+            }
+        } else {
+            let last_tail = {
+                let last = &self.lines[el];
+                let eb = ec.min(last.len());
+                if last.is_char_boundary(eb) { last[eb..].to_owned() } else { String::new() }
+            };
+            self.lines.drain((sl + 1)..=el);
+            let first = &mut self.lines[sl];
+            let fa = sc.min(first.len());
+            if first.is_char_boundary(fa) {
+                first.truncate(fa);
+            }
+            first.push_str(&last_tail);
+        }
+        self.cursor_line = sl;
+        self.cursor_col = sc;
+        self.sel_anchor = None;
+        self.clamp_cursor();
+        true
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        if self.selection_range().is_none() {
+            return false;
+        }
+        self.snapshot_undo();
+        let deleted = self.delete_selection_raw();
+        if deleted {
+            self.dirty = true;
+            self.refresh_derived();
+        }
+        deleted
+    }
+
+    fn selected_line_span(&self) -> (usize, usize) {
+        if let Some(((sl, _), (mut el, ec))) = self.selection_range() {
+            if el > sl && ec == 0 {
+                el -= 1;
+            }
+            (sl, el.min(self.lines.len().saturating_sub(1)))
+        } else {
+            (self.cursor_line, self.cursor_line)
+        }
+    }
+
+    /// Toggles `// ` comment prefix on every selected line (or the current line).
+    pub fn toggle_comment_selection(&mut self) {
         if self.find_focused {
             return;
         }
         self.snapshot_undo();
+        let (sl, el) = self.selected_line_span();
+        let all_commented = (sl..=el).all(|li| {
+            let t = self.lines[li].trim_start();
+            t.is_empty() || t.starts_with("//")
+        }) && (sl..=el).any(|li| self.lines[li].trim_start().starts_with("//"));
+        if all_commented {
+            for li in sl..=el {
+                let line = &mut self.lines[li];
+                let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+                if line[indent..].starts_with("// ") {
+                    line.replace_range(indent..indent + 3, "");
+                } else if line[indent..].starts_with("//") {
+                    line.replace_range(indent..indent + 2, "");
+                }
+            }
+        } else {
+            let min_indent = (sl..=el)
+                .filter(|&li| !self.lines[li].trim().is_empty())
+                .map(|li| self.lines[li].bytes().take_while(|b| *b == b' ' || *b == b'\t').count())
+                .min()
+                .unwrap_or(0);
+            for li in sl..=el {
+                let line = &mut self.lines[li];
+                if !line.trim().is_empty() && min_indent <= line.len() && line.is_char_boundary(min_indent) {
+                    line.insert_str(min_indent, "// ");
+                }
+            }
+        }
+        self.dirty = true;
+        self.clamp_cursor();
+        self.refresh_derived();
+    }
+
+    /// Indents (`outdent = false`) or outdents (`outdent = true`) selected lines by 4 spaces.
+    pub fn indent_selection(&mut self, outdent: bool) {
+        if self.find_focused {
+            return;
+        }
+        self.snapshot_undo();
+        let (sl, el) = self.selected_line_span();
+        for li in sl..=el {
+            let line = &mut self.lines[li];
+            if outdent {
+                let spaces = line.bytes().take(4).take_while(|b| *b == b' ').count();
+                if spaces > 0 {
+                    line.replace_range(0..spaces, "");
+                } else if line.starts_with('\t') {
+                    line.remove(0);
+                }
+            } else {
+                line.insert_str(0, "    ");
+            }
+        }
+        self.dirty = true;
+        self.clamp_cursor();
+        self.refresh_derived();
+    }
+
+    /// Duplicates the selected text inline, or duplicates the current line below.
+    pub fn duplicate_selection_or_line(&mut self) {
+        if self.find_focused {
+            return;
+        }
+        if let Some(sel) = self.selected_text() {
+            let Some((_, (el, ec))) = self.selection_range() else { return };
+            self.snapshot_undo();
+            self.cursor_line = el;
+            self.cursor_col = ec;
+            self.sel_anchor = None;
+            self.insert_text(&sel);
+        } else {
+            self.snapshot_undo();
+            let copy = self.lines[self.cursor_line].clone();
+            self.lines.insert(self.cursor_line + 1, copy);
+            self.cursor_line += 1;
+            self.dirty = true;
+            self.refresh_derived();
+        }
+    }
+
+    /// Transforms selected text in place (e.g. UPPERCASE / lowercase).
+    pub fn transform_selection<F: FnOnce(&str) -> String>(&mut self, f: F) {
+        let Some(sel) = self.selected_text() else { return };
+        let Some(((sl, sc), _)) = self.selection_range() else { return };
+        let next = f(&sel);
+        self.snapshot_undo();
+        self.delete_selection_raw();
+        self.insert_text_raw(&next);
+        self.sel_anchor = Some((sl, sc));
+        self.dirty = true;
+        self.refresh_derived();
+    }
+
+    fn insert_text_raw(&mut self, text: &str) {
         self.clamp_cursor();
         let line = &mut self.lines[self.cursor_line];
         let tail = line.split_off(self.cursor_col);
@@ -153,11 +402,20 @@ impl BufferState {
                 }
             }
         }
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if self.find_focused {
+            return;
+        }
+        self.snapshot_undo();
+        self.delete_selection_raw();
+        self.insert_text_raw(text);
         self.dirty = true;
         self.refresh_derived();
     }
 
-    /// VS Code-style smart character insert: auto-closes brackets/quotes & skips over existing closers.
+    /// VS Code-style smart character insert: surrounds selection, auto-closes brackets/quotes & skips over existing closers.
     pub fn insert_char_smart(&mut self, text: &str) {
         if self.find_focused {
             return;
@@ -167,13 +425,37 @@ impl BufferState {
             self.insert_text(text);
             return;
         };
+        // Surround selected text with matching brackets/quotes (just like VS Code!).
+        if let Some(sel) = self.selected_text() {
+            let close = match ch {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                _ => None,
+            };
+            if let Some(close) = close {
+                let Some(((sl, sc), _)) = self.selection_range() else { return };
+                self.snapshot_undo();
+                self.delete_selection_raw();
+                let wrapped = format!("{ch}{sel}{close}");
+                self.insert_text_raw(&wrapped);
+                // Keep inner selection highlighted just like VS Code.
+                self.sel_anchor = Some((sl, sc + ch.len_utf8()));
+                self.cursor_col = self.cursor_col.saturating_sub(close.len_utf8());
+                self.dirty = true;
+                self.refresh_derived();
+                return;
+            }
+        }
         self.clamp_cursor();
         let line = &self.lines[self.cursor_line];
         let next_ch = line[self.cursor_col..].chars().next();
         let prev_ch = if self.cursor_col > 0 { line[..self.cursor_col].chars().last() } else { None };
 
-        // Skip over closing bracket/quote if already right under cursor.
-        if matches!(ch, ')' | ']' | '}' | '"' | '\'') && next_ch == Some(ch) {
+        // Skip over closing bracket/quote if already right under cursor (only when no selection).
+        if self.selection_range().is_none() && matches!(ch, ')' | ']' | '}' | '"' | '\'') && next_ch == Some(ch) {
             self.cursor_col += ch.len_utf8();
             return;
         }
@@ -189,6 +471,7 @@ impl BufferState {
         };
         if let Some(close) = closer {
             self.snapshot_undo();
+            self.delete_selection_raw();
             let line = &mut self.lines[self.cursor_line];
             let pair = format!("{ch}{close}");
             line.insert_str(self.cursor_col, &pair);
@@ -236,6 +519,10 @@ impl BufferState {
         if self.find_focused {
             return;
         }
+        if self.selection_range().is_some() {
+            self.delete_selection();
+            return;
+        }
         self.snapshot_undo();
         self.clamp_cursor();
         if self.cursor_col > 0 {
@@ -272,6 +559,10 @@ impl BufferState {
 
     pub fn delete_forward(&mut self) {
         if self.find_focused {
+            return;
+        }
+        if self.selection_range().is_some() {
+            self.delete_selection();
             return;
         }
         self.snapshot_undo();
@@ -673,5 +964,29 @@ mod tests {
 
         b.insert_char_smart("\"");
         assert_eq!(b.lines[1], "    \"\"");
+    }
+
+    #[test]
+    fn selection_and_operations_work() {
+        let mut b = BufferState::from_text(None, "let hello = 1;\nlet world = 2;");
+        b.select_word_at(0, 6);
+        assert_eq!(b.selected_text().as_deref(), Some("hello"));
+        // Surround with quotes
+        b.insert_char_smart("\"");
+        assert_eq!(b.lines[0], "let \"hello\" = 1;");
+        // Uppercase inner selection
+        b.transform_selection(|s| s.to_uppercase());
+        assert_eq!(b.lines[0], "let \"HELLO\" = 1;");
+        // Comment both lines
+        b.select_all();
+        b.toggle_comment_selection();
+        assert_eq!(b.lines[0], "// let \"HELLO\" = 1;");
+        assert_eq!(b.lines[1], "// let world = 2;");
+        b.toggle_comment_selection();
+        assert_eq!(b.lines[0], "let \"HELLO\" = 1;");
+        // Delete selection
+        b.select_word_at(0, 6);
+        assert!(b.delete_selection());
+        assert_eq!(b.lines[0], "let \"\" = 1;");
     }
 }
