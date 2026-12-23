@@ -128,6 +128,7 @@ pub struct Workbench {
     file_clipboard: Option<FileClipboard>,
     cursor_blink_on: bool,
     cursor_blink_at: Instant,
+    last_edit_at: Option<Instant>,
 }
 
 impl Workbench {
@@ -191,6 +192,7 @@ impl Workbench {
             file_clipboard: None,
             cursor_blink_on: true,
             cursor_blink_at: Instant::now(),
+            last_edit_at: None,
         };
 
         if let Some(target) = initial {
@@ -217,6 +219,15 @@ impl Workbench {
                         wb.cursor_blink_on = !wb.cursor_blink_on;
                         wb.cursor_blink_at = Instant::now();
                         should_notify = true;
+                    }
+                    if wb.config.auto_save
+                        && let Some(at) = wb.last_edit_at
+                        && at.elapsed() >= Duration::from_millis(wb.config.auto_save_delay_ms)
+                    {
+                        wb.last_edit_at = None;
+                        if wb.try_save_editor(cx) {
+                            should_notify = true;
+                        }
                     }
                     if should_notify {
                         cx.notify();
@@ -254,6 +265,30 @@ impl Workbench {
         self.config.zoom_level = 0.0;
         self.config.save();
         self.status_toast = Some("Zoom: 100%".into());
+    }
+
+    fn try_save_editor(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(buf) = &mut self.editor else { return false };
+        if !buf.dirty || buf.path.is_none() {
+            return false;
+        }
+        if buf.save().is_ok() {
+            let path = buf.path.clone();
+            let text = buf.text();
+            if let (Some(client), Some(p)) = (&self.lsp, path.clone())
+                && p.extension().is_some_and(|e| e == "rs")
+            {
+                client.did_save(&p, &text);
+            }
+            if let Some(p) = path {
+                self.refresh_diff_async(p, cx);
+            }
+            if let Some(root) = self.workspace.clone() {
+                self.refresh_git_async(root, cx);
+            }
+            return true;
+        }
+        false
     }
 
     fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
@@ -299,6 +334,7 @@ impl Workbench {
                     }
                 }
                 self.editor = Some(buf);
+                self.last_edit_at = None;
                 self.hover_text = None;
                 self.completions.clear();
                 self.code_actions.clear();
@@ -965,23 +1001,9 @@ impl Workbench {
             return;
         }
         if ctrl && !shift && key.eq_ignore_ascii_case("s") {
-            if let Some(buf) = &mut self.editor
-                && let Ok(()) = buf.save()
-            {
-                let path = buf.path.clone();
-                let text = buf.text();
+            self.last_edit_at = None;
+            if self.try_save_editor(cx) {
                 self.status_toast = Some("Saved".into());
-                if let (Some(client), Some(p)) = (&self.lsp, path.clone())
-                    && p.extension().is_some_and(|e| e == "rs")
-                {
-                    client.did_save(&p, &text);
-                }
-                if let Some(p) = path {
-                    self.refresh_diff_async(p, cx);
-                }
-                if let Some(root) = self.workspace.clone() {
-                    self.refresh_git_async(root, cx);
-                }
             }
             cx.notify();
             return;
@@ -1447,12 +1469,13 @@ impl Workbench {
                 edited = true;
             }
             _ if !ctrl && let Some(ch) = &ks.key_char => {
-                buf.insert_text(ch);
+                buf.insert_char_smart(ch);
                 edited = true;
             }
             _ => {}
         }
         if edited {
+            self.last_edit_at = Some(Instant::now());
             self.completions.clear();
             self.hover_text = None;
             self.notify_lsp_change();
@@ -1516,6 +1539,11 @@ impl Workbench {
                 self.config.sidebar_visible = !self.config.sidebar_visible;
                 self.config.save();
             }
+            "toggle_auto_save" => {
+                self.config.auto_save = !self.config.auto_save;
+                self.config.save();
+                self.status_toast = Some(if self.config.auto_save { "Auto Save: On" } else { "Auto Save: Off" }.into());
+            }
             "toggle_sticky" => {
                 self.config.sticky_scroll = !self.config.sticky_scroll;
                 self.config.save();
@@ -1575,6 +1603,7 @@ impl Workbench {
             ("rust-analyzer: Go to Definition".into(), "goto_def".into()),
             ("Editor: Find in File (Ctrl+F)".into(), "find".into()),
             ("View: Toggle Sidebar (Ctrl+B)".into(), "toggle_sidebar".into()),
+            ("File: Toggle Auto Save".into(), "toggle_auto_save".into()),
             ("View: Toggle Sticky Scroll".into(), "toggle_sticky".into()),
             ("View: Zoom In (Ctrl+Shift+=)".into(), "zoom_in".into()),
             ("View: Zoom Out (Ctrl+Shift+-)".into(), "zoom_out".into()),

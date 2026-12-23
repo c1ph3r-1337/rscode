@@ -157,6 +157,50 @@ impl BufferState {
         self.refresh_derived();
     }
 
+    /// VS Code-style smart character insert: auto-closes brackets/quotes & skips over existing closers.
+    pub fn insert_char_smart(&mut self, text: &str) {
+        if self.find_focused {
+            return;
+        }
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            self.insert_text(text);
+            return;
+        };
+        self.clamp_cursor();
+        let line = &self.lines[self.cursor_line];
+        let next_ch = line[self.cursor_col..].chars().next();
+        let prev_ch = if self.cursor_col > 0 { line[..self.cursor_col].chars().last() } else { None };
+
+        // Skip over closing bracket/quote if already right under cursor.
+        if matches!(ch, ')' | ']' | '}' | '"' | '\'') && next_ch == Some(ch) {
+            self.cursor_col += ch.len_utf8();
+            return;
+        }
+
+        // Auto-close matching pairs.
+        let closer = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' if prev_ch != Some('\\') => Some('"'),
+            '\'' if matches!(prev_ch, None | Some(' ' | '\t' | '(' | '[' | '{' | ',' | '=' | ':' | ';')) => Some('\''),
+            _ => None,
+        };
+        if let Some(close) = closer {
+            self.snapshot_undo();
+            let line = &mut self.lines[self.cursor_line];
+            let pair = format!("{ch}{close}");
+            line.insert_str(self.cursor_col, &pair);
+            self.cursor_col += ch.len_utf8();
+            self.dirty = true;
+            self.refresh_derived();
+            return;
+        }
+
+        self.insert_text(text);
+    }
+
     pub fn insert_newline_indented(&mut self) {
         if self.find_focused {
             return;
@@ -164,7 +208,24 @@ impl BufferState {
         self.clamp_cursor();
         let cur = &self.lines[self.cursor_line];
         let indent_len = cur.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
-        let mut indent = cur[..indent_len].to_owned();
+        let base_indent = cur[..indent_len].to_owned();
+        let prev_ch = cur[..self.cursor_col].trim_end().chars().last();
+        let next_ch = cur[self.cursor_col..].trim_start().chars().next();
+        let between_pair = matches!((prev_ch, next_ch), (Some('{'), Some('}')) | (Some('['), Some(']')) | (Some('('), Some(')')));
+        if between_pair {
+            let inner = format!("{base_indent}    ");
+            self.snapshot_undo();
+            let line = &mut self.lines[self.cursor_line];
+            let tail = line.split_off(self.cursor_col);
+            self.lines.insert(self.cursor_line + 1, inner.clone());
+            self.lines.insert(self.cursor_line + 2, format!("{base_indent}{tail}"));
+            self.cursor_line += 1;
+            self.cursor_col = inner.len();
+            self.dirty = true;
+            self.refresh_derived();
+            return;
+        }
+        let mut indent = base_indent;
         if cur[..self.cursor_col].trim_end().ends_with('{') {
             indent.push_str("    ");
         }
@@ -178,8 +239,24 @@ impl BufferState {
         self.snapshot_undo();
         self.clamp_cursor();
         if self.cursor_col > 0 {
-            let prev = prev_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
-            self.lines[self.cursor_line].replace_range(prev..self.cursor_col, "");
+            let line = &mut self.lines[self.cursor_line];
+            let prev = prev_char_boundary(line, self.cursor_col);
+            let prev_ch = line[prev..self.cursor_col].chars().next();
+            let next_ch = line[self.cursor_col..].chars().next();
+            let is_empty_pair = matches!(
+                (prev_ch, next_ch),
+                (Some('('), Some(')'))
+                    | (Some('['), Some(']'))
+                    | (Some('{'), Some('}'))
+                    | (Some('"'), Some('"'))
+                    | (Some('\''), Some('\''))
+            );
+            let del_end = if is_empty_pair {
+                next_char_boundary(line, self.cursor_col)
+            } else {
+                self.cursor_col
+            };
+            line.replace_range(prev..del_end, "");
             self.cursor_col = prev;
             self.dirty = true;
             self.refresh_derived();
@@ -572,5 +649,29 @@ mod tests {
         assert_eq!(b.find_matches.len(), 2);
         b.close_find();
         assert!(!b.find_open);
+    }
+
+    #[test]
+    fn smart_brackets_quotes_enter_and_backspace_work() {
+        let mut b = BufferState::from_text(None, "");
+        b.insert_char_smart("(");
+        assert_eq!(b.text(), "()");
+        assert_eq!(b.cursor_col, 1);
+        b.insert_char_smart(")");
+        assert_eq!(b.text(), "()");
+        assert_eq!(b.cursor_col, 2);
+        b.move_cursor(0, -1);
+        b.backspace();
+        assert_eq!(b.text(), "");
+
+        b.insert_char_smart("{");
+        assert_eq!(b.text(), "{}");
+        b.insert_newline_indented();
+        assert_eq!(b.text(), "{\n    \n}");
+        assert_eq!(b.cursor_line, 1);
+        assert_eq!(b.cursor_col, 4);
+
+        b.insert_char_smart("\"");
+        assert_eq!(b.lines[1], "    \"\"");
     }
 }
