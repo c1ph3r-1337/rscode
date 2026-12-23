@@ -229,6 +229,7 @@ impl Workbench {
                         let line_count = buf.lines.len();
                         client.did_open(&abs, &text);
                         client.request_inlay_hints(&abs, line_count);
+                        client.request_semantic_tokens(&abs);
                     }
                 }
                 self.editor = Some(buf);
@@ -290,6 +291,7 @@ impl Workbench {
                         && buf.is_rust()
                     {
                         client.request_inlay_hints(path, buf.lines.len());
+                        client.request_semantic_tokens(path);
                     }
                 }
                 LspEvent::Diagnostics { uri, items } => {
@@ -306,6 +308,14 @@ impl Workbench {
                         && crate::lsp::file_uri(p) == uri
                     {
                         buf.inlay_hints = items;
+                    }
+                }
+                LspEvent::SemanticTokens { uri, items } => {
+                    if let Some(buf) = &mut self.editor
+                        && let Some(p) = &buf.path
+                        && crate::lsp::file_uri(p) == uri
+                    {
+                        buf.semantic_tokens = items;
                     }
                 }
                 LspEvent::Hover { text, .. } => {
@@ -560,6 +570,7 @@ impl Workbench {
         {
             client.did_change(path, &buf.text());
             client.request_inlay_hints(path, buf.lines.len());
+            client.request_semantic_tokens(path);
         }
     }
 
@@ -1044,27 +1055,105 @@ impl Workbench {
         matches!(kind, TokenKind::FnKeyword | TokenKind::Comment | TokenKind::Keyword)
     }
 
+    fn render_window_title(&self) -> Option<Div> {
+        let buf = self.editor.as_ref()?;
+        let t = &self.theme;
+        let gs = buf.path.as_ref().and_then(|p| self.git_status.lock().unwrap().get(p).copied());
+        let (git_label, git_color) = match gs {
+            Some(GitState::Modified) => ("M", t.git_modified),
+            Some(GitState::Untracked) => ("U", t.git_untracked),
+            Some(GitState::Added) => ("A", t.git_added),
+            Some(GitState::Deleted) => ("D", t.git_deleted),
+            None => ("", t.fg_muted),
+        };
+        let dirty = if buf.dirty { " •" } else { "" };
+        let title = format!("{}{dirty}", buf.title());
+        let parent = buf.parent_label();
+        let is_rust = buf.is_rust();
+        let hdr_icon = buf.path.as_ref().and_then(|p| {
+            let name = p.file_name()?.to_string_lossy();
+            material_icon_path(&name, false, false)
+        });
+        // Pinned to ROOT window so opening or resizing the sidebar NEVER shifts the filename left!
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(self.s(36.0)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(self.s(6.0)))
+                .map(|el| match hdr_icon {
+                    Some(icon_path) => el.child(gpui::img(icon_path).size(px(self.s(15.0)))),
+                    None => el.child(div().text_size(px(self.s(12.0))).text_color(if is_rust { rgba(0xde7a45ff) } else { t.accent }).child(if is_rust { "⚙" } else { "●" })),
+                })
+                .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(title))
+                .when(!parent.is_empty(), |el| el.child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(parent)))
+                .when(!git_label.is_empty(), |el| el.child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(git_color).child(git_label))),
+        )
+    }
+
+    fn semantic_color(&self, token_type: &str) -> (Rgba, bool) {
+        let t = &self.theme;
+        match token_type {
+            "function" | "method" | "macro" => (t.syn_func, false),
+            "keyword" => (t.syn_number, true),
+            "string" => (t.syn_string, false),
+            "formatSpecifier" | "escapeSequence" => (t.syn_punct, false),
+            "comment" => (t.syn_comment, true),
+            "type" | "struct" | "enum" | "interface" | "trait" | "typeAlias" | "builtinType" | "typeParameter" => (t.syn_type, false),
+            "number" => (t.syn_number, false),
+            "property" | "enumMember" => (rgba(0xf07178ff), false),
+            "namespace" => (t.syn_type, false),
+            "punctuation" | "operator" => (t.syn_punct, false),
+            "parameter" | "variable" => (t.fg, false),
+            _ => (t.fg, false),
+        }
+    }
+
+    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool)> {
+        if sem_spans.is_empty() {
+            return tokenize_line(line)
+                .into_iter()
+                .map(|tok| (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)))
+                .collect();
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let mut sorted: Vec<&&crate::lsp::SemanticSpan> = sem_spans.iter().collect();
+        sorted.sort_by_key(|s| s.start);
+        for span in sorted {
+            let s = span.start.min(chars.len());
+            let e = span.end.min(chars.len());
+            if s > cursor {
+                let gap: String = chars[cursor..s].iter().collect();
+                for tok in tokenize_line(&gap) {
+                    out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)));
+                }
+            }
+            if e > s {
+                let text: String = chars[s..e].iter().collect();
+                let (color, italic) = self.semantic_color(&span.token_type);
+                out.push((text, color, italic));
+                cursor = e;
+            }
+        }
+        if cursor < chars.len() {
+            let tail: String = chars[cursor..].iter().collect();
+            for tok in tokenize_line(&tail) {
+                out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)));
+            }
+        }
+        out
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let h = self.s(36.0);
-        let (title, parent, git_label, git_color, is_rust) = match &self.editor {
-            Some(buf) => {
-                let gs = buf
-                    .path
-                    .as_ref()
-                    .and_then(|p| self.git_status.lock().unwrap().get(p).copied());
-                let (gl, gc) = match gs {
-                    Some(GitState::Modified) => ("M", t.git_modified),
-                    Some(GitState::Untracked) => ("U", t.git_untracked),
-                    Some(GitState::Added) => ("A", t.git_added),
-                    Some(GitState::Deleted) => ("D", t.git_deleted),
-                    None => ("", t.fg_muted),
-                };
-                let dirty = if buf.dirty { " •" } else { "" };
-                (format!("{}{dirty}", buf.title()), buf.parent_label(), gl, gc, buf.is_rust())
-            }
-            None => (String::new(), String::new(), "", t.fg_muted, false),
-        };
         div()
             .id("window-header")
             .relative()
@@ -1078,31 +1167,6 @@ impl Workbench {
                 wb.header_hovered = *hovered;
                 cx.notify();
             }))
-            // Exact static horizontal center of the window — clean top-left with no "rust-analyzer" label!
-            .when(!title.is_empty(), |hdr| {
-                let hdr_icon = self.editor.as_ref().and_then(|b| b.path.as_ref()).and_then(|p| {
-                    let name = p.file_name()?.to_string_lossy();
-                    material_icon_path(&name, false, false)
-                });
-                hdr.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(self.s(6.0)))
-                        .map(|el| match hdr_icon {
-                            Some(icon_path) => el.child(gpui::img(icon_path).size(px(self.s(15.0)))),
-                            None => el.child(div().text_size(px(self.s(12.0))).text_color(if is_rust { rgba(0xde7a45ff) } else { t.accent }).child(if is_rust { "⚙" } else { "●" })),
-                        })
-                        .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(title))
-                        .when(!parent.is_empty(), |el| el.child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(parent)))
-                        .when(!git_label.is_empty(), |el| el.child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(git_color).child(git_label))),
-                )
-            })
             // Right: hover-only icon buttons matching reference screenshot (Run ▷, Close ×, More •••).
             .child(
                 div()
@@ -1330,6 +1394,13 @@ impl Workbench {
             }
             m
         };
+        let sem_by_line: HashMap<usize, Vec<&crate::lsp::SemanticSpan>> = {
+            let mut m: HashMap<usize, Vec<&crate::lsp::SemanticSpan>> = HashMap::new();
+            for s in &buf.semantic_tokens {
+                m.entry(s.line).or_default().push(s);
+            }
+            m
+        };
         let find_active = buf.find_matches.get(buf.find_active);
 
         let mut rows = div().flex_1().flex().flex_col().overflow_hidden().pt(px(if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 }));
@@ -1368,7 +1439,8 @@ impl Workbench {
                 );
             }
 
-            let tokens = tokenize_line(line);
+            let line_sem = sem_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
+            let tokens = self.render_line_tokens(line, line_sem);
             let mut code_row = div()
                 .relative()
                 .flex()
@@ -1395,14 +1467,13 @@ impl Workbench {
                 );
             }
 
-            for tok in tokens {
-                let kind = tok.kind;
+            for (text, color, italic) in tokens {
                 code_row = code_row.child(
                     div()
                         .whitespace_nowrap()
-                        .text_color(self.token_color(kind))
-                        .when(Self::token_is_italic(kind), |el| el.italic())
-                        .child(tok.text),
+                        .text_color(color)
+                        .when(italic, |el| el.italic())
+                        .child(text),
                 );
             }
             if line.is_empty() {
@@ -2586,6 +2657,7 @@ impl Render for Workbench {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(root_row)
+            .children(self.render_window_title())
             .children(self.render_overlay(window, cx))
     }
 }

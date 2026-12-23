@@ -57,11 +57,20 @@ pub struct CodeActionItem {
     pub edits: Vec<(usize, usize, usize, usize, String)>, // line,col,end_line,end_col,new_text
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticSpan {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub token_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum LspEvent {
     Status(LspStatus),
     Diagnostics { uri: String, items: Vec<Diagnostic> },
     InlayHints { uri: String, items: Vec<InlayHint> },
+    SemanticTokens { uri: String, items: Vec<SemanticSpan> },
     Hover { text: String, line: usize, col: usize },
     Completions { items: Vec<CompletionItem> },
     Definition { path: PathBuf, line: usize, col: usize },
@@ -106,6 +115,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 enum PendingKind {
     Init,
     InlayHints,
+    SemanticTokens,
     Hover { line: usize, col: usize },
     Completion,
     Definition,
@@ -140,16 +150,18 @@ impl LspClient {
         let (tx, rx) = mpsc::channel();
         let pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>> = Arc::new(Mutex::new(HashMap::new()));
         let initialized = Arc::new(Mutex::new(false));
+        let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let _ = tx.send(LspEvent::Status(LspStatus::Starting));
 
         let tx_reader = tx.clone();
         let pending_reader = pending.clone();
         let stdin_reader = stdin.clone();
         let init_flag = initialized.clone();
+        let legend_reader = token_legend.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Some(msg) = read_lsp_message(&mut reader) {
-                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag);
+                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag, &legend_reader);
             }
             let _ = tx_reader.send(LspEvent::Status(LspStatus::Error("exited".into())));
         });
@@ -205,6 +217,13 @@ impl LspClient {
                 "textDocument": {
                     "publishDiagnostics": { "relatedInformation": true },
                     "inlayHint": { "dynamicRegistration": false },
+                    "semanticTokens": {
+                        "dynamicRegistration": false,
+                        "requests": { "full": true },
+                        "tokenTypes": ["namespace","type","class","enum","interface","struct","typeParameter","parameter","variable","property","enumMember","event","function","method","macro","keyword","modifier","comment","string","number","regexp","operator","formatSpecifier","punctuation"],
+                        "tokenModifiers": ["declaration","definition","readonly","static","deprecated","abstract","async","modification","documentation","defaultLibrary"],
+                        "formats": ["relative"]
+                    },
                     "hover": { "contentFormat": ["plaintext", "markdown"] },
                     "completion": { "completionItem": { "snippetSupport": false } },
                     "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } } },
@@ -291,6 +310,19 @@ impl LspClient {
         self.send_request("textDocument/inlayHint", params, PendingKind::InlayHints, uri);
     }
 
+    pub fn request_semantic_tokens(&self, path: &Path) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        self.send_request(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": { "uri": uri } }),
+            PendingKind::SemanticTokens,
+            uri,
+        );
+    }
+
     pub fn request_hover(&self, path: &Path, line: usize, col: usize) {
         if !self.is_ready() {
             return;
@@ -367,6 +399,7 @@ fn handle_message(
     pending: &Arc<Mutex<HashMap<i64, (PendingKind, String)>>>,
     stdin: &Arc<Mutex<ChildStdin>>,
     init_flag: &Arc<Mutex<bool>>,
+    legend: &Arc<Mutex<Vec<String>>>,
 ) {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         match method {
@@ -427,11 +460,37 @@ fn handle_message(
     let result = msg.get("result").unwrap_or(&Value::Null);
     match kind {
         PendingKind::Init => {
+            if let Some(types) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"].as_array() {
+                *legend.lock().unwrap() = types.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
             *init_flag.lock().unwrap() = true;
             if let Ok(mut w) = stdin.lock() {
                 let _ = write_lsp_message(&mut *w, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
             }
             let _ = tx.send(LspEvent::Status(LspStatus::Ready));
+        }
+        PendingKind::SemanticTokens => {
+            let legend = legend.lock().unwrap();
+            let mut items = Vec::new();
+            if let Some(data) = result["data"].as_array() {
+                let (mut line, mut col) = (0usize, 0usize);
+                for chunk in data.chunks_exact(5) {
+                    let dl = chunk[0].as_u64().unwrap_or(0) as usize;
+                    let ds = chunk[1].as_u64().unwrap_or(0) as usize;
+                    let len = chunk[2].as_u64().unwrap_or(0) as usize;
+                    let ty = chunk[3].as_u64().unwrap_or(0) as usize;
+                    if dl > 0 {
+                        line += dl;
+                        col = ds;
+                    } else {
+                        col += ds;
+                    }
+                    if let Some(token_type) = legend.get(ty) {
+                        items.push(SemanticSpan { line, start: col, end: col + len, token_type: token_type.clone() });
+                    }
+                }
+            }
+            let _ = tx.send(LspEvent::SemanticTokens { uri, items });
         }
         PendingKind::InlayHints => {
             let items = result

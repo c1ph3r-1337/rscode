@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::lsp::{Diagnostic, InlayHint};
+use crate::lsp::{Diagnostic, InlayHint, SemanticSpan};
 use crate::syntax::{Scope, analyze_scopes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub struct BufferState {
     pub scopes: Vec<Scope>,
     pub diagnostics: Vec<Diagnostic>,
     pub inlay_hints: Vec<InlayHint>,
+    pub semantic_tokens: Vec<SemanticSpan>,
     // Isolated Finder state — when `find_focused` is true, editor never receives text keys.
     pub find_open: bool,
     pub find_focused: bool,
@@ -44,6 +45,7 @@ impl Default for BufferState {
             scopes: Vec::new(),
             diagnostics: Vec::new(),
             inlay_hints: Vec::new(),
+            semantic_tokens: Vec::new(),
             find_open: false,
             find_focused: false,
             find_query: String::new(),
