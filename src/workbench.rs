@@ -17,7 +17,7 @@ use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
 use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
-use crate::syntax::{TokenKind, closing_brace_label, main_fn_lines, sticky_headers_for, tokenize_line};
+use crate::syntax::{TokenKind, closing_brace_label, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line};
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -252,7 +252,7 @@ impl Workbench {
                         }
                     }
                     if let Some(at) = wb.hints_refresh_at
-                        && at.elapsed() >= Duration::from_millis(80)
+                        && at.elapsed() >= Duration::from_millis(100)
                     {
                         wb.hints_refresh_at = None;
                         if let (Some(client), Some(buf)) = (&wb.lsp, &wb.editor)
@@ -449,18 +449,20 @@ impl Workbench {
                         buf.diagnostics = items;
                     }
                 }
-                LspEvent::InlayHints { uri, items } => {
+                LspEvent::InlayHints { uri, version, items } => {
                     if let Some(buf) = &mut self.editor
                         && let Some(p) = &buf.path
                         && crate::lsp::file_uri(p) == uri
+                        && version >= client.current_doc_version(p)
                     {
                         buf.inlay_hints = items;
                     }
                 }
-                LspEvent::SemanticTokens { uri, items } => {
+                LspEvent::SemanticTokens { uri, version, items } => {
                     if let Some(buf) = &mut self.editor
                         && let Some(p) = &buf.path
                         && crate::lsp::file_uri(p) == uri
+                        && version >= client.current_doc_version(p)
                     {
                         buf.semantic_tokens = items;
                     }
@@ -1023,15 +1025,14 @@ impl Workbench {
         self.run_in_panel_cwd(cmd, BottomTab::Output, cwd);
     }
 
-    fn notify_lsp_change(&self) {
+    fn notify_lsp_change(&mut self) {
         if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
             && let Some(path) = &buf.path
             && buf.is_rust()
         {
-            let text = buf.text();
-            client.did_change(path, &text);
-            client.request_inlay_hints(path, &text);
-            client.request_semantic_tokens(path);
+            client.did_change(path, &buf.text());
+            // Debounce inlay hints & semantic tokens so rapid typing never floods rust-analyzer with -32801 cancels.
+            self.hints_refresh_at = Some(Instant::now());
         }
     }
 
@@ -2118,10 +2119,10 @@ impl Workbench {
         out
     }
 
-    fn colorize_brackets(tokens: Vec<(String, Rgba, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool)> {
+    fn colorize_brackets(tokens: Vec<(String, Rgba, bool, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool)> {
         let mut out = Vec::with_capacity(tokens.len());
-        for (text, color, italic) in tokens {
-            let is_bracket_run = !text.is_empty() && text.chars().all(|c| "(){}[]".contains(c));
+        for (text, color, italic, allow_bracket_color) in tokens {
+            let is_bracket_run = allow_bracket_color && !text.is_empty() && text.chars().all(|c| "(){}[]".contains(c));
             if is_bracket_run {
                 for ch in text.chars() {
                     let c = if matches!(ch, '(' | '{' | '[') {
@@ -2141,11 +2142,14 @@ impl Workbench {
         out
     }
 
-    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool)> {
+    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool)> {
         if sem_spans.is_empty() {
             return tokenize_line(line)
                 .into_iter()
-                .map(|tok| (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)))
+                .map(|tok| {
+                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                    (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br)
+                })
                 .collect();
         }
         let chars: Vec<char> = line.chars().collect();
@@ -2159,20 +2163,24 @@ impl Workbench {
             if s > cursor {
                 let gap: String = chars[cursor..s].iter().collect();
                 for tok in tokenize_line(&gap) {
-                    out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)));
+                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                    out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
                 }
             }
             if e > s {
                 let text: String = chars[s..e].iter().collect();
                 let (color, italic) = self.semantic_color(&span.token_type);
-                out.push((text, color, italic));
+                // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
+                let allow_br = !matches!(span.token_type.as_str(), "string" | "comment" | "formatSpecifier" | "escapeSequence");
+                out.push((text, color, italic, allow_br));
                 cursor = e;
             }
         }
         if cursor < chars.len() {
             let tail: String = chars[cursor..].iter().collect();
             for tok in tokenize_line(&tail) {
-                out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind)));
+                let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
             }
         }
         out
@@ -2412,11 +2420,22 @@ impl Workbench {
             }
             m
         };
+        let fallback_hints: Vec<crate::lsp::InlayHint> = if self.config.inlay_hints && buf.is_rust() {
+            infer_local_let_hints(&buf.lines)
+        } else {
+            Vec::new()
+        };
         let hints_by_line: HashMap<usize, Vec<&crate::lsp::InlayHint>> = {
             let mut m: HashMap<usize, Vec<&crate::lsp::InlayHint>> = HashMap::new();
             if self.config.inlay_hints {
                 for h in &buf.inlay_hints {
                     m.entry(h.line).or_default().push(h);
+                }
+                // Fill in obvious local `let` hints when `rust-analyzer` returned none for that line (e.g. unlinked scratch files).
+                for h in &fallback_hints {
+                    if !m.contains_key(&h.line) {
+                        m.entry(h.line).or_default().push(h);
+                    }
                 }
             }
             m

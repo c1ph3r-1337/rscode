@@ -230,6 +230,90 @@ pub fn main_fn_lines(lines: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// Lightweight fallback type-hint inference for unlinked `.rs` scratch files
+/// (e.g. `src/new_fiel.rs` or files without a `Cargo.toml`) where `rust-analyzer` returns `[]`.
+/// Never emits hints for bare assignments (no `let`) or lines that already have `: Type`.
+pub fn infer_local_let_hints(lines: &[String]) -> Vec<crate::lsp::InlayHint> {
+    let mut hints = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(after_let) = trimmed.strip_prefix("let ") else { continue };
+        let after_mut = after_let.strip_prefix("mut ").unwrap_or(after_let);
+        let leading_ws = line.len() - trimmed.len();
+        let after_mut_offset = leading_ws + (trimmed.len() - after_mut.len());
+        let ident_len = after_mut
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if ident_len == 0 {
+            continue;
+        }
+        let ident = &after_mut[..ident_len];
+        if ident == "_" {
+            continue;
+        }
+        let rest = after_mut[ident_len..].trim_start();
+        // Already explicitly annotated (`let x: i32 = ...;`) or not an initializer.
+        if rest.starts_with(':') || !rest.starts_with('=') {
+            continue;
+        }
+        let expr = rest[1..].trim().trim_end_matches(';').trim();
+        let ty = infer_expr_type(expr);
+        let Some(ty) = ty else { continue };
+        let col = after_mut_offset + ident_len;
+        let label = format!(": {ty}");
+        hints.push(crate::lsp::InlayHint {
+            line: line_idx,
+            col,
+            text_edit: Some((line_idx, col, label.clone())),
+            label,
+        });
+    }
+    hints
+}
+
+fn infer_expr_type(expr: &str) -> Option<&'static str> {
+    if expr.is_empty() {
+        return None;
+    }
+    if expr == "true" || expr == "false" {
+        return Some("bool");
+    }
+    if expr.starts_with('"') && expr.ends_with('"') && expr.len() >= 2 {
+        return Some("&str");
+    }
+    if expr.starts_with('\'') && expr.ends_with('\'') && expr.len() >= 3 {
+        return Some("char");
+    }
+    if expr.starts_with("String::new(")
+        || expr.starts_with("String::from(")
+        || expr.ends_with(".to_string()")
+        || expr.ends_with(".to_owned()")
+    {
+        return Some("String");
+    }
+    if expr.starts_with("vec![") || expr.starts_with("Vec::new(") {
+        return Some("Vec<_>");
+    }
+    let clean = expr.replace('_', "");
+    let num = clean.strip_prefix('-').unwrap_or(&clean);
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        return Some("i32");
+    }
+    if let Some((a, b)) = num.split_once('.')
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Some("f64");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +339,35 @@ mod tests {
         assert_eq!(sticky[0].label, "fn main");
         assert_eq!(closing_brace_label(&scopes, 5), Some("fn main"));
         assert_eq!(main_fn_lines(&lines), vec![0]);
+    }
+
+    #[test]
+    fn infer_local_let_hints_handles_declarations_and_skips_assignments() {
+        let lines: Vec<String> = [
+            "fn main() {",
+            "    let random = \"string\";",
+            "    let mut num = 5;",
+            "    let pi = 3.14;",
+            "    let ok = true;",
+            "    let s = String::new();",
+            "    let typed: u32 = 1;",
+            "    random = \"other\";",
+            "}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let hints = infer_local_let_hints(&lines);
+        let summary: Vec<(usize, usize, &str)> = hints.iter().map(|h| (h.line, h.col, h.label.as_str())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, 14, ": &str"),
+                (2, 15, ": i32"),
+                (3, 10, ": f64"),
+                (4, 10, ": bool"),
+                (5, 9, ": String"),
+            ]
+        );
     }
 }

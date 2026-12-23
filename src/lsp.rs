@@ -74,8 +74,8 @@ pub struct SemanticSpan {
 pub enum LspEvent {
     Status(LspStatus),
     Diagnostics { uri: String, items: Vec<Diagnostic> },
-    InlayHints { uri: String, items: Vec<InlayHint> },
-    SemanticTokens { uri: String, items: Vec<SemanticSpan> },
+    InlayHints { uri: String, version: i32, items: Vec<InlayHint> },
+    SemanticTokens { uri: String, version: i32, items: Vec<SemanticSpan> },
     RefreshHints,
     Hover { text: String, line: usize, col: usize },
     Completions { items: Vec<CompletionItem> },
@@ -142,18 +142,44 @@ pub fn strip_snippet_placeholders(s: &str) -> String {
 
 pub fn file_uri(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    format!("file://{}", abs.to_string_lossy())
+    let raw = abs.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("file://{encoded}")
 }
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    uri.strip_prefix("file://").map(PathBuf::from)
+    let raw = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%'
+            && i + 2 < raw_bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 #[derive(Clone, Copy)]
 enum PendingKind {
     Init,
-    InlayHints,
-    SemanticTokens,
+    InlayHints { version: i32 },
+    SemanticTokens { version: i32 },
     Hover { line: usize, col: usize },
     Completion,
     Definition,
@@ -348,11 +374,17 @@ impl LspClient {
         }));
     }
 
+    pub fn current_doc_version(&self, path: &Path) -> i32 {
+        let uri = file_uri(path);
+        self.version_map.lock().unwrap().get(&uri).copied().unwrap_or(1)
+    }
+
     pub fn request_inlay_hints(&self, path: &Path, text: &str) {
         if !self.is_ready() {
             return;
         }
         let uri = file_uri(path);
+        let version = self.version_map.lock().unwrap().get(&uri).copied().unwrap_or(1);
         let lines: Vec<&str> = text.split('\n').collect();
         let end_line = lines.len().saturating_sub(1);
         let end_char = lines.last().map(|l| l.len()).unwrap_or(0);
@@ -363,7 +395,7 @@ impl LspClient {
                 "end": { "line": end_line, "character": end_char }
             }
         });
-        self.send_request("textDocument/inlayHint", params, PendingKind::InlayHints, uri);
+        self.send_request("textDocument/inlayHint", params, PendingKind::InlayHints { version }, uri);
     }
 
     pub fn request_semantic_tokens(&self, path: &Path) {
@@ -371,10 +403,11 @@ impl LspClient {
             return;
         }
         let uri = file_uri(path);
+        let version = self.version_map.lock().unwrap().get(&uri).copied().unwrap_or(1);
         self.send_request(
             "textDocument/semanticTokens/full",
             json!({ "textDocument": { "uri": uri } }),
-            PendingKind::SemanticTokens,
+            PendingKind::SemanticTokens { version },
             uri,
         );
     }
@@ -527,7 +560,7 @@ fn handle_message(
     if let Some(err) = msg.get("error") {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
         // `-32801` = content modified during indexing; ask workbench to retry cleanly.
-        if code == -32801 && matches!(kind, PendingKind::InlayHints | PendingKind::SemanticTokens) {
+        if code == -32801 && matches!(kind, PendingKind::InlayHints { .. } | PendingKind::SemanticTokens { .. }) {
             let _ = tx.send(LspEvent::RefreshHints);
         }
         return;
@@ -550,7 +583,7 @@ fn handle_message(
             let _ = tx.send(LspEvent::Status(LspStatus::Ready));
             let _ = tx.send(LspEvent::RefreshHints);
         }
-        PendingKind::SemanticTokens => {
+        PendingKind::SemanticTokens { version } => {
             let legend = legend.lock().unwrap();
             let mut items = Vec::new();
             if let Some(data) = result["data"].as_array() {
@@ -571,9 +604,9 @@ fn handle_message(
                     }
                 }
             }
-            let _ = tx.send(LspEvent::SemanticTokens { uri, items });
+            let _ = tx.send(LspEvent::SemanticTokens { uri, version, items });
         }
-        PendingKind::InlayHints => {
+        PendingKind::InlayHints { version } => {
             let items = result
                 .as_array()
                 .into_iter()
@@ -608,7 +641,7 @@ fn handle_message(
                     })
                 })
                 .collect();
-            let _ = tx.send(LspEvent::InlayHints { uri, items });
+            let _ = tx.send(LspEvent::InlayHints { uri, version, items });
         }
         PendingKind::Hover { line, col } => {
             let text = match &result["contents"] {
@@ -735,5 +768,13 @@ mod tests {
         write_lsp_message(&mut wire, &input).unwrap();
         let parsed = read_lsp_message(&mut BufReader::new(wire.as_slice())).unwrap();
         assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn file_uri_round_trips_spaces_and_special_chars() {
+        let p = Path::new("/tmp/my rust project/src/main.rs");
+        let uri = file_uri(p);
+        assert!(uri.contains("my%20rust%20project"), "got {uri}");
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(p));
     }
 }
