@@ -1078,7 +1078,16 @@ impl Workbench {
                     .flex_col()
                     .items_center()
                     .gap(px(self.s(8.0)))
-                    .child(gpui::svg().path("logo.svg").size(px(logo_sz)).text_color(t.accent))
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(logo_sz))
+                            // 3-layer shaded ribbon (dark back, mid front, bright fold + highlight sheen) tinted to active theme.
+                            .child(gpui::svg().path("logo-back.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.45))
+                            .child(gpui::svg().path("logo-front.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.76))
+                            .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(t.accent))
+                            .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xffffff26))),
+                    )
                     .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
                     .child(div().text_size(px(self.s(14.0))).text_color(t.fg_muted).child("Native GPUI Code Editor • rust-analyzer • Kitty Terminal")),
             )

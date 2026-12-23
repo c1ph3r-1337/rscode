@@ -16,7 +16,9 @@ struct EmbeddedAssets;
 impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
-            "logo.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo.svg"))),
+            "logo-back.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo-back.svg"))),
+            "logo-front.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo-front.svg"))),
+            "logo-fold.svg" => Some(Cow::Borrowed(include_bytes!("../assets/logo-fold.svg"))),
             "play.svg" => Some(Cow::Borrowed(include_bytes!("../assets/play.svg"))),
             "close.svg" => Some(Cow::Borrowed(include_bytes!("../assets/close.svg"))),
             "more.svg" => Some(Cow::Borrowed(include_bytes!("../assets/more.svg"))),
@@ -25,7 +27,7 @@ impl AssetSource for EmbeddedAssets {
     }
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(vec!["logo.svg".into(), "play.svg".into(), "close.svg".into(), "more.svg".into()])
+        Ok(vec!["logo-back.svg".into(), "logo-front.svg".into(), "logo-fold.svg".into(), "play.svg".into(), "close.svg".into(), "more.svg".into()])
     }
 }
 
