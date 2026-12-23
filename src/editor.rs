@@ -100,7 +100,7 @@ impl BufferState {
         self.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e == "rs")
     }
 
-    fn snapshot_undo(&mut self) {
+    pub fn snapshot_undo(&mut self) {
         self.undo.push((self.lines.clone(), self.cursor_line, self.cursor_col));
         if self.undo.len() > 100 {
             self.undo.remove(0);
