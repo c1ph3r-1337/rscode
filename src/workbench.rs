@@ -978,22 +978,26 @@ impl Workbench {
                         .when(!git_label.is_empty(), |el| el.child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(git_color).child(git_label))),
                 )
             })
-            // Right: hover-only quick actions (Run, Terminal, Extensions, Sidebar toggle).
+            // Right: hover-only icon buttons matching reference screenshot (Run ▷, Close ×, More •••).
             .child(
                 div()
                     .ml_auto()
-                    .pr(px(self.s(12.0)))
+                    .pr(px(self.s(10.0)))
                     .flex()
                     .items_center()
-                    .gap(px(self.s(8.0)))
+                    .gap(px(self.s(2.0)))
                     .opacity(if self.header_hovered { 1.0 } else { 0.0 })
                     .child(
                         div()
                             .id("hdr-run")
                             .cursor_pointer()
-                            .text_size(px(self.s(12.0)))
-                            .text_color(t.accent)
-                            .child("▶ Run")
+                            .size(px(self.s(24.0)))
+                            .rounded(px(self.s(6.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|d| d.bg(t.list_hover))
+                            .child(gpui::svg().path("play.svg").size(px(self.s(14.0))).text_color(t.fg_muted))
                             .on_click(cx.listener(|wb, _, _, cx| {
                                 wb.run_active_rust();
                                 cx.notify();
@@ -1001,25 +1005,36 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .id("hdr-term")
+                            .id("hdr-close")
                             .cursor_pointer()
-                            .text_size(px(self.s(12.0)))
-                            .text_color(t.fg_muted)
-                            .child(">_")
+                            .size(px(self.s(24.0)))
+                            .rounded(px(self.s(6.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|d| d.bg(t.list_hover))
+                            .child(gpui::svg().path("close.svg").size(px(self.s(14.0))).text_color(t.fg_muted))
                             .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.toggle_terminal_panel();
+                                wb.editor = None;
+                                wb.hover_text = None;
+                                wb.completions.clear();
+                                wb.code_actions.clear();
                                 cx.notify();
                             })),
                     )
                     .child(
                         div()
-                            .id("hdr-ext")
+                            .id("hdr-more")
                             .cursor_pointer()
-                            .text_size(px(self.s(12.0)))
-                            .text_color(t.fg_muted)
-                            .child("⊞")
+                            .size(px(self.s(24.0)))
+                            .rounded(px(self.s(6.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|d| d.bg(t.list_hover))
+                            .child(gpui::svg().path("more.svg").size(px(self.s(14.0))).text_color(t.fg_muted))
                             .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.overlay = OverlayMode::Extensions;
+                                wb.overlay = OverlayMode::CommandPalette;
                                 wb.overlay_query.clear();
                                 wb.overlay_index = 0;
                                 cx.notify();
