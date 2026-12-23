@@ -63,6 +63,7 @@ pub struct Workbench {
     overlay: OverlayMode,
     overlay_query: String,
     overlay_index: usize,
+    overlay_scroll: usize,
     lsp: Option<Arc<LspClient>>,
     lsp_status: LspStatus,
     hover_text: Option<String>,
@@ -99,6 +100,7 @@ impl Workbench {
             overlay: OverlayMode::None,
             overlay_query: String::new(),
             overlay_index: 0,
+            overlay_scroll: 0,
             lsp: None,
             lsp_status: LspStatus::Idle,
             hover_text: None,
@@ -525,6 +527,7 @@ impl Workbench {
             self.overlay = OverlayMode::CommandPalette;
             self.overlay_query.clear();
             self.overlay_index = 0;
+            self.overlay_scroll = 0;
             cx.notify();
             return;
         }
@@ -532,6 +535,7 @@ impl Workbench {
             self.overlay = OverlayMode::QuickOpen;
             self.overlay_query.clear();
             self.overlay_index = 0;
+            self.overlay_scroll = 0;
             cx.notify();
             return;
         }
@@ -539,6 +543,7 @@ impl Workbench {
             self.overlay = OverlayMode::Extensions;
             self.overlay_query.clear();
             self.overlay_index = 0;
+            self.overlay_scroll = 0;
             cx.notify();
             return;
         }
@@ -615,12 +620,22 @@ impl Workbench {
                 "backspace" => {
                     self.overlay_query.pop();
                     self.overlay_index = 0;
+                    self.overlay_scroll = 0;
                 }
                 "down" => {
-                    self.overlay_index = self.overlay_index.saturating_add(1);
+                    let count = self.overlay_item_count();
+                    if count > 0 {
+                        self.overlay_index = (self.overlay_index + 1).min(count - 1);
+                        if self.overlay_index >= self.overlay_scroll + 8 {
+                            self.overlay_scroll = self.overlay_index.saturating_sub(7);
+                        }
+                    }
                 }
                 "up" => {
                     self.overlay_index = self.overlay_index.saturating_sub(1);
+                    if self.overlay_index < self.overlay_scroll {
+                        self.overlay_scroll = self.overlay_index;
+                    }
                 }
                 "enter" => {
                     self.execute_overlay_selection(cx);
@@ -628,6 +643,7 @@ impl Workbench {
                 _ if !ctrl && let Some(ch) = &ks.key_char => {
                     self.overlay_query.push_str(ch);
                     self.overlay_index = 0;
+                    self.overlay_scroll = 0;
                 }
                 _ => {}
             }
@@ -838,12 +854,20 @@ impl Workbench {
         }
     }
 
+    fn overlay_item_count(&self) -> usize {
+        match self.overlay {
+            OverlayMode::CommandPalette => self.filtered_commands().len(),
+            OverlayMode::QuickOpen => self.filtered_files().len(),
+            OverlayMode::Extensions => self.filtered_extensions().len(),
+            OverlayMode::None => 0,
+        }
+    }
+
     fn filtered_files(&self) -> Vec<&TreeEntry> {
         let q = self.overlay_query.to_lowercase();
         self.tree
             .iter()
             .filter(|e| !e.is_dir && (q.is_empty() || e.name.to_lowercase().contains(&q) || e.path.to_string_lossy().to_lowercase().contains(&q)))
-            .take(12)
             .collect()
     }
 
@@ -871,7 +895,7 @@ impl Workbench {
             all.push((format!("Theme: {name}"), format!("theme:{name}")));
         }
         let q = self.overlay_query.to_lowercase();
-        all.into_iter().filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q)).take(12).collect()
+        all.into_iter().filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q)).collect()
     }
 
     fn filtered_extensions(&self) -> Vec<&ExtensionInfo> {
@@ -1935,6 +1959,19 @@ impl Workbench {
             .flex_col()
             .gap(px(self.s(10.0)))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
+                let dy = match ev.delta {
+                    gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                    gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
+                };
+                if dy == 0 {
+                    return;
+                }
+                let total = wb.overlay_item_count();
+                let max_scroll = total.saturating_sub(max_rows);
+                wb.overlay_scroll = (wb.overlay_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
+                cx.notify();
+            }))
             .child(div().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child(title))
             .child(
                 div()
@@ -1951,7 +1988,8 @@ impl Workbench {
         match self.overlay {
             OverlayMode::CommandPalette => {
                 let cmds = self.filtered_commands();
-                card = card.children(cmds.into_iter().take(max_rows).enumerate().map(|(i, (label, action))| {
+                let start = self.overlay_scroll.min(cmds.len().saturating_sub(max_rows));
+                card = card.children(cmds.into_iter().enumerate().skip(start).take(max_rows).map(|(i, (label, action))| {
                     let selected = i == self.overlay_index;
                     div()
                         .id(("cmd-row", i))
@@ -1973,7 +2011,8 @@ impl Workbench {
             }
             OverlayMode::QuickOpen => {
                 let files = self.filtered_files();
-                card = card.children(files.into_iter().take(max_rows).enumerate().map(|(i, e)| {
+                let start = self.overlay_scroll.min(files.len().saturating_sub(max_rows));
+                card = card.children(files.into_iter().enumerate().skip(start).take(max_rows).map(|(i, e)| {
                     let selected = i == self.overlay_index;
                     let p = e.path.clone();
                     div()
@@ -1996,6 +2035,7 @@ impl Workbench {
             }
             OverlayMode::Extensions => {
                 let exts = self.filtered_extensions();
+                let start = self.overlay_scroll.min(exts.len().saturating_sub(max_rows));
                 card = card
                     .child(
                         div()
@@ -2008,7 +2048,7 @@ impl Workbench {
                             .child(div().text_size(px(self.s(12.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("rust-analyzer LSP"))
                             .child(div().text_size(px(self.s(11.5))).text_color(if find_rust_analyzer().is_some() { t.accent } else { t.diag_error }).child(if find_rust_analyzer().is_some() { self.lsp_status.label() } else { "Not found in PATH".into() })),
                     )
-                    .children(exts.into_iter().take(max_rows).enumerate().map(|(i, ext)| {
+                    .children(exts.into_iter().enumerate().skip(start).take(max_rows).map(|(i, ext)| {
                         let preset = ext.preset.clone();
                         div()
                             .id(("ext-row", i))
