@@ -142,6 +142,7 @@ pub struct Workbench {
     cursor_blink_on: bool,
     cursor_blink_at: Instant,
     last_edit_at: Option<Instant>,
+    hints_refresh_at: Option<Instant>,
 }
 
 impl Workbench {
@@ -213,6 +214,7 @@ impl Workbench {
             cursor_blink_on: true,
             cursor_blink_at: Instant::now(),
             last_edit_at: None,
+            hints_refresh_at: None,
         };
 
         if let Some(target) = initial {
@@ -247,6 +249,19 @@ impl Workbench {
                         wb.last_edit_at = None;
                         if wb.try_save_editor(cx) {
                             should_notify = true;
+                        }
+                    }
+                    if let Some(at) = wb.hints_refresh_at
+                        && at.elapsed() >= Duration::from_millis(260)
+                    {
+                        wb.hints_refresh_at = None;
+                        if let (Some(client), Some(buf)) = (&wb.lsp, &wb.editor)
+                            && let Some(path) = &buf.path
+                            && buf.is_rust()
+                        {
+                            let text = buf.text();
+                            client.request_inlay_hints(path, &text);
+                            client.request_semantic_tokens(path);
                         }
                     }
                     if should_notify {
@@ -348,10 +363,10 @@ impl Workbench {
                     }
                     if let Some(client) = &self.lsp {
                         let text = buf.text();
-                        let line_count = buf.lines.len();
                         client.did_open(&abs, &text);
-                        client.request_inlay_hints(&abs, line_count);
+                        client.request_inlay_hints(&abs, &text);
                         client.request_semantic_tokens(&abs);
+                        self.hints_refresh_at = Some(Instant::now());
                     }
                 }
                 self.editor = Some(buf);
@@ -408,16 +423,21 @@ impl Workbench {
             changed = true;
             match ev {
                 LspEvent::Status(st) => {
-                    let became_ready = st == LspStatus::Ready && self.lsp_status != LspStatus::Ready;
+                    let is_ready = st == LspStatus::Ready;
                     self.lsp_status = st;
-                    if became_ready
+                    if is_ready
                         && let Some(buf) = &self.editor
                         && let Some(path) = &buf.path
                         && buf.is_rust()
                     {
-                        client.request_inlay_hints(path, buf.lines.len());
+                        let text = buf.text();
+                        client.request_inlay_hints(path, &text);
                         client.request_semantic_tokens(path);
+                        self.hints_refresh_at = Some(Instant::now());
                     }
+                }
+                LspEvent::RefreshHints => {
+                    self.hints_refresh_at = Some(Instant::now());
                 }
                 LspEvent::Diagnostics { uri, items } => {
                     if let Some(buf) = &mut self.editor
@@ -1006,8 +1026,9 @@ impl Workbench {
             && let Some(path) = &buf.path
             && buf.is_rust()
         {
-            client.did_change(path, &buf.text());
-            client.request_inlay_hints(path, buf.lines.len());
+            let text = buf.text();
+            client.did_change(path, &text);
+            client.request_inlay_hints(path, &text);
             client.request_semantic_tokens(path);
         }
     }
@@ -2663,11 +2684,12 @@ impl Workbench {
                 .map(|hs| {
                     hs.iter()
                         .map(|h| {
-                            let (ec, ins) = match &h.text_edit {
-                                Some((_, c, txt)) => ((*c).min(line.len()), txt.clone()),
-                                None => (h.col.min(line.len()), h.label.clone()),
+                            // Only hints with a `textEdits` payload (like `: i32`, `: String`) insert on double-click!
+                            let meta = match &h.text_edit {
+                                Some((_, c, txt)) => format!("{}\0{}", (*c).min(line.len()), txt),
+                                None => String::new(),
                             };
-                            (h.col.min(line.len()), h.label.clone(), format!("{ec}\0{ins}"))
+                            (h.col.min(line.len()), h.label.clone(), meta)
                         })
                         .collect()
                 })

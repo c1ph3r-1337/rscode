@@ -76,6 +76,7 @@ pub enum LspEvent {
     Diagnostics { uri: String, items: Vec<Diagnostic> },
     InlayHints { uri: String, items: Vec<InlayHint> },
     SemanticTokens { uri: String, items: Vec<SemanticSpan> },
+    RefreshHints,
     Hover { text: String, line: usize, col: usize },
     Completions { items: Vec<CompletionItem> },
     Definition { path: PathBuf, line: usize, col: usize },
@@ -266,7 +267,12 @@ impl LspClient {
                     "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } } },
                     "definition": { "linkSupport": false }
                 },
-                "window": { "workDoneProgress": true }
+                "window": { "workDoneProgress": true },
+                "workspace": {
+                    "configuration": true,
+                    "inlayHint": { "refreshSupport": true },
+                    "semanticTokens": { "refreshSupport": true }
+                }
             },
             "initializationOptions": {
                 "checkOnSave": true,
@@ -332,16 +338,19 @@ impl LspClient {
         }));
     }
 
-    pub fn request_inlay_hints(&self, path: &Path, line_count: usize) {
+    pub fn request_inlay_hints(&self, path: &Path, text: &str) {
         if !self.is_ready() {
             return;
         }
         let uri = file_uri(path);
+        let lines: Vec<&str> = text.split('\n').collect();
+        let end_line = lines.len().saturating_sub(1);
+        let end_char = lines.last().map(|l| l.len()).unwrap_or(0);
         let params = json!({
             "textDocument": { "uri": uri },
             "range": {
                 "start": { "line": 0, "character": 0 },
-                "end": { "line": line_count.max(1), "character": 0 }
+                "end": { "line": end_line, "character": end_char }
             }
         });
         self.send_request("textDocument/inlayHint", params, PendingKind::InlayHints, uri);
@@ -475,16 +484,26 @@ fn handle_message(
                     _ => {}
                 }
             }
-            "window/workDoneProgress/create" | "client/registerCapability" | "workspace/configuration" => {
+            "window/workDoneProgress/create"
+            | "client/registerCapability"
+            | "workspace/configuration"
+            | "workspace/inlayHint/refresh"
+            | "workspace/semanticTokens/refresh"
+            | "workspace/diagnostic/refresh" => {
                 if let Some(id) = msg.get("id") {
                     let reply = if method == "workspace/configuration" {
-                        json!({ "jsonrpc": "2.0", "id": id, "result": [] })
+                        let count = msg["params"]["items"].as_array().map(Vec::len).unwrap_or(0);
+                        let items: Vec<Value> = std::iter::repeat_n(json!({}), count).collect();
+                        json!({ "jsonrpc": "2.0", "id": id, "result": items })
                     } else {
                         json!({ "jsonrpc": "2.0", "id": id, "result": null })
                     };
                     if let Ok(mut w) = stdin.lock() {
                         let _ = write_lsp_message(&mut *w, &reply);
                     }
+                }
+                if method == "workspace/inlayHint/refresh" || method == "workspace/semanticTokens/refresh" {
+                    let _ = tx.send(LspEvent::RefreshHints);
                 }
             }
             _ => {}
@@ -494,6 +513,14 @@ fn handle_message(
 
     let Some(id) = msg.get("id").and_then(Value::as_i64) else { return };
     let Some((kind, uri)) = pending.lock().unwrap().remove(&id) else { return };
+    if let Some(err) = msg.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+        // `-32801` = content modified during indexing; ask workbench to retry cleanly.
+        if code == -32801 && matches!(kind, PendingKind::InlayHints | PendingKind::SemanticTokens) {
+            let _ = tx.send(LspEvent::RefreshHints);
+        }
+        return;
+    }
     let result = msg.get("result").unwrap_or(&Value::Null);
     match kind {
         PendingKind::Init => {
@@ -536,11 +563,17 @@ fn handle_message(
                 .flatten()
                 .filter_map(|h| {
                     let pos = h.get("position")?;
-                    let label = match &h["label"] {
+                    let mut label = match &h["label"] {
                         Value::String(s) => s.clone(),
                         Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect::<String>(),
                         _ => return None,
                     };
+                    if h["paddingLeft"].as_bool() == Some(true) && !label.starts_with(' ') {
+                        label.insert(0, ' ');
+                    }
+                    if h["paddingRight"].as_bool() == Some(true) && !label.ends_with(' ') {
+                        label.push(' ');
+                    }
                     let text_edit = h
                         .get("textEdits")
                         .and_then(Value::as_array)
