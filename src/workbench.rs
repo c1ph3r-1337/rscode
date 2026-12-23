@@ -91,6 +91,8 @@ pub struct Workbench {
     sidebar_tab: SidebarTab,
     ext_query: String,
     ext_search_focused: bool,
+    ext_scroll: usize,
+    tree_scroll: usize,
     new_item_is_dir: Option<bool>,
     new_item_name: String,
 }
@@ -134,6 +136,8 @@ impl Workbench {
             sidebar_tab: SidebarTab::Explorer,
             ext_query: String::new(),
             ext_search_focused: false,
+            ext_scroll: 0,
+            tree_scroll: 0,
             new_item_is_dir: None,
             new_item_name: String::new(),
         };
@@ -767,9 +771,11 @@ impl Workbench {
                 }
                 "backspace" => {
                     self.ext_query.pop();
+                    self.ext_scroll = 0;
                 }
                 _ if !ctrl && let Some(ch) = &ks.key_char => {
                     self.ext_query.push_str(ch);
+                    self.ext_scroll = 0;
                 }
                 _ => {}
             }
@@ -1851,6 +1857,10 @@ impl Workbench {
             .flex_col()
             .overflow_hidden()
             .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                // Never scroll the editor when Command Palette / Quick Open overlay is open.
+                if wb.overlay != OverlayMode::None {
+                    return;
+                }
                 if let Some(b) = &mut wb.editor {
                     let dy = match ev.delta {
                         gpui::ScrollDelta::Lines(p) => -p.y * 3.0,
@@ -1879,6 +1889,8 @@ impl Workbench {
                 .iter()
                 .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q) || e.publisher.to_lowercase().contains(&q))
                 .collect();
+            let total_ext = filtered.len();
+            let ext_start = self.ext_scroll.min(total_ext.saturating_sub(14));
             let ra_ok = find_rust_analyzer().is_some();
             return div()
                 .id("right-explorer-panel")
@@ -1936,10 +1948,24 @@ impl Workbench {
                 )
                 .child(
                     div()
+                        .id("ext-list-scroll")
                         .flex_1()
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
+                            cx.stop_propagation();
+                            let dy = match ev.delta {
+                                gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                                gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
+                            };
+                            if dy == 0 {
+                                return;
+                            }
+                            let max_scroll = total_ext.saturating_sub(14);
+                            wb.ext_scroll = (wb.ext_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .px(px(self.s(14.0)))
@@ -1957,7 +1983,7 @@ impl Workbench {
                                 )
                                 .child(div().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error })),
                         )
-                        .children(filtered.into_iter().take(28).enumerate().map(|(i, ext)| {
+                        .children(filtered.into_iter().enumerate().skip(ext_start).take(32).map(|(i, ext)| {
                             let preset = ext.preset.clone();
                             div()
                                 .id(("sb-ext", i))
@@ -2103,11 +2129,25 @@ impl Workbench {
             })
             .child(
                 div()
+                    .id("explorer-tree-scroll")
                     .flex_1()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(self.tree.iter().take(48).enumerate().map(|(idx, entry)| {
+                    .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                        cx.stop_propagation();
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                            gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 22.0).round() as isize,
+                        };
+                        if dy == 0 {
+                            return;
+                        }
+                        let max_scroll = wb.tree.len().saturating_sub(18);
+                        wb.tree_scroll = (wb.tree_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
+                        cx.notify();
+                    }))
+                    .children(self.tree.iter().enumerate().skip(self.tree_scroll).take(48).map(|(idx, entry)| {
                         let is_active = active_path.as_ref() == Some(&entry.path);
                         let gs = git_map.get(&entry.path).copied();
                         let (dot_color, letter) = match gs {
@@ -2363,6 +2403,7 @@ impl Workbench {
             .gap(px(self.s(4.0)))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
                 let dy = match ev.delta {
                     gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
                     gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
@@ -2498,12 +2539,16 @@ impl Workbench {
         Some(
             div()
                 .id("command-palette-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(rgba(0x00000044))
+                .on_scroll_wheel(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|wb, _, _, cx| {
