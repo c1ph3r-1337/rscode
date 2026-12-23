@@ -22,12 +22,27 @@ impl AssetSource for EmbeddedAssets {
             "play.svg" => Some(Cow::Borrowed(include_bytes!("../assets/play.svg"))),
             "close.svg" => Some(Cow::Borrowed(include_bytes!("../assets/close.svg"))),
             "more.svg" => Some(Cow::Borrowed(include_bytes!("../assets/more.svg"))),
+            "new-file.svg" => Some(Cow::Borrowed(include_bytes!("../assets/new-file.svg"))),
+            "new-folder.svg" => Some(Cow::Borrowed(include_bytes!("../assets/new-folder.svg"))),
+            "refresh.svg" => Some(Cow::Borrowed(include_bytes!("../assets/refresh.svg"))),
+            "collapse-all.svg" => Some(Cow::Borrowed(include_bytes!("../assets/collapse-all.svg"))),
             _ => None,
         })
     }
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(vec!["logo-back.svg".into(), "logo-front.svg".into(), "logo-fold.svg".into(), "play.svg".into(), "close.svg".into(), "more.svg".into()])
+        Ok(vec![
+            "logo-back.svg".into(),
+            "logo-front.svg".into(),
+            "logo-fold.svg".into(),
+            "play.svg".into(),
+            "close.svg".into(),
+            "more.svg".into(),
+            "new-file.svg".into(),
+            "new-folder.svg".into(),
+            "refresh.svg".into(),
+            "collapse-all.svg".into(),
+        ])
     }
 }
 

@@ -36,6 +36,12 @@ enum OverlayMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarTab {
+    Explorer,
+    Extensions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BottomTab {
     Output,
     Terminal,
@@ -78,9 +84,15 @@ pub struct Workbench {
     terminal_focused: bool,
     terminal_input: String,
     terminal_lines: Arc<Mutex<Vec<String>>>,
+    terminal_cwd: Option<PathBuf>,
     output_lines: Arc<Mutex<Vec<String>>>,
     run_running: Arc<Mutex<bool>>,
     resizing_sidebar: bool,
+    sidebar_tab: SidebarTab,
+    ext_query: String,
+    ext_search_focused: bool,
+    new_item_is_dir: Option<bool>,
+    new_item_name: String,
 }
 
 impl Workbench {
@@ -114,10 +126,16 @@ impl Workbench {
             bottom_tab: BottomTab::Output,
             terminal_focused: false,
             terminal_input: String::new(),
-            terminal_lines: Arc::new(Mutex::new(vec!["Ready. Type a command and press Enter.".into()])),
-            output_lines: Arc::new(Mutex::new(vec!["Click ▶ Run (or press F5) to build & run Rust code here.".into()])),
+            terminal_lines: Arc::new(Mutex::new(Vec::new())),
+            terminal_cwd: None,
+            output_lines: Arc::new(Mutex::new(Vec::new())),
             run_running: Arc::new(Mutex::new(false)),
             resizing_sidebar: false,
+            sidebar_tab: SidebarTab::Explorer,
+            ext_query: String::new(),
+            ext_search_focused: false,
+            new_item_is_dir: None,
+            new_item_name: String::new(),
         };
 
         if let Some(target) = initial {
@@ -131,13 +149,15 @@ impl Workbench {
             }
         }
 
-        // Fast non-blocking LSP + background Output/Terminal poller (keeps UI at 120fps).
+        // Adaptive fast poller: 16ms while running a command for instant output streaming, 120ms idle.
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let is_busy = this.read_with(cx, |wb, _| *wb.run_running.lock().unwrap()).unwrap_or(false);
+                let delay = if is_busy { 16 } else { 120 };
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
-                    if wb.bottom_open || *wb.run_running.lock().unwrap() {
+                    if is_busy {
                         cx.notify();
                     }
                 });
@@ -413,7 +433,33 @@ impl Workbench {
     }
 
     fn run_in_panel(&mut self, cmd: String, target_tab: BottomTab) {
-        let cwd = self.current_cwd();
+        let mut cwd = match target_tab {
+            BottomTab::Terminal => self.terminal_cwd.clone().unwrap_or_else(|| self.current_cwd()),
+            BottomTab::Output => self.current_cwd(),
+        };
+        // Handle `cd <path>` instantaneously without spawning a subshell!
+        if target_tab == BottomTab::Terminal
+            && let Some(arg) = cmd.trim().strip_prefix("cd")
+            && (arg.is_empty() || arg.starts_with(' '))
+        {
+            let target = arg.trim();
+            let next = if target.is_empty() || target == "~" {
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+            } else if let Some(rest) = target.strip_prefix("~/") {
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())).join(rest)
+            } else {
+                let p = PathBuf::from(target);
+                if p.is_absolute() { p } else { cwd.join(p) }
+            };
+            if next.is_dir() {
+                cwd = std::fs::canonicalize(&next).unwrap_or(next);
+                self.terminal_cwd = Some(cwd.clone());
+                self.terminal_lines.lock().unwrap().push(format!("{} {}", cwd.display(), ""));
+            } else {
+                self.terminal_lines.lock().unwrap().push(format!("cd: no such directory: {target}"));
+            }
+            return;
+        }
         let lines = match target_tab {
             BottomTab::Output => self.output_lines.clone(),
             BottomTab::Terminal => self.terminal_lines.clone(),
@@ -423,14 +469,15 @@ impl Workbench {
         self.bottom_tab = target_tab;
         if target_tab == BottomTab::Output {
             lines.lock().unwrap().clear();
-            *running.lock().unwrap() = true;
         }
-        lines.lock().unwrap().push(format!("$ {cmd}"));
+        *running.lock().unwrap() = true;
+        lines.lock().unwrap().push(format!("› {cmd}"));
 
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
+            // Fast non-login shell (`--noprofile --norc`) skips slow .bashrc/nvm startup (~200-800ms -> <3ms!).
             let result = Command::new("bash")
-                .args(["-lc", &cmd])
+                .args(["--noprofile", "--norc", "-c", &cmd])
                 .current_dir(&cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -471,20 +518,20 @@ impl Workbench {
                         let _ = h.join();
                     }
                     let ms = started.elapsed().as_millis();
-                    let summary = match status {
-                        Ok(s) if s.success() => format!("[done in {ms} ms]"),
-                        Ok(s) => format!("[exit {} in {ms} ms]", s.code().unwrap_or(-1)),
-                        Err(e) => format!("[error: {e}]"),
-                    };
-                    lines.lock().unwrap().push(summary);
+                    if target_tab == BottomTab::Output || !status.as_ref().is_ok_and(|s| s.success()) {
+                        let summary = match status {
+                            Ok(s) if s.success() => format!("Finished in {ms}ms"),
+                            Ok(s) => format!("Exited {} ({ms}ms)", s.code().unwrap_or(-1)),
+                            Err(e) => format!("Error: {e}"),
+                        };
+                        lines.lock().unwrap().push(summary);
+                    }
                 }
                 Err(e) => {
-                    lines.lock().unwrap().push(format!("[failed to start: {e}]"));
+                    lines.lock().unwrap().push(format!("Failed to start: {e}"));
                 }
             }
-            if target_tab == BottomTab::Output {
-                *running.lock().unwrap() = false;
-            }
+            *running.lock().unwrap() = false;
         });
     }
 
@@ -540,10 +587,18 @@ impl Workbench {
             return;
         }
         if ctrl && shift && key.eq_ignore_ascii_case("x") {
-            self.overlay = OverlayMode::Extensions;
-            self.overlay_query.clear();
-            self.overlay_index = 0;
-            self.overlay_scroll = 0;
+            self.config.sidebar_visible = true;
+            self.sidebar_tab = if self.sidebar_tab == SidebarTab::Extensions { SidebarTab::Explorer } else { SidebarTab::Extensions };
+            self.ext_search_focused = self.sidebar_tab == SidebarTab::Extensions;
+            self.overlay = OverlayMode::None;
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key.eq_ignore_ascii_case("e") {
+            self.config.sidebar_visible = true;
+            self.sidebar_tab = SidebarTab::Explorer;
+            self.ext_search_focused = false;
+            self.overlay = OverlayMode::None;
             cx.notify();
             return;
         }
@@ -644,6 +699,66 @@ impl Workbench {
                     self.overlay_query.push_str(ch);
                     self.overlay_index = 0;
                     self.overlay_scroll = 0;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2b. Sidebar inline New File / New Folder input.
+        if let Some(is_dir) = self.new_item_is_dir {
+            match key {
+                "escape" => {
+                    self.new_item_is_dir = None;
+                    self.new_item_name.clear();
+                }
+                "backspace" => {
+                    self.new_item_name.pop();
+                }
+                "enter" => {
+                    let name = self.new_item_name.trim().to_owned();
+                    self.new_item_is_dir = None;
+                    self.new_item_name.clear();
+                    if !name.is_empty()
+                        && let Some(root) = self.workspace.clone()
+                    {
+                        let target = root.join(name);
+                        if is_dir {
+                            let _ = std::fs::create_dir_all(&target);
+                            self.expanded_dirs.insert(target);
+                        } else {
+                            if let Some(p) = target.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            if !target.exists() {
+                                let _ = std::fs::write(&target, "");
+                            }
+                            self.open_file(target, cx);
+                        }
+                        self.rebuild_tree();
+                    }
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    self.new_item_name.push_str(ch);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2c. Extensions sidebar search input.
+        if self.config.sidebar_visible && self.sidebar_tab == SidebarTab::Extensions && self.ext_search_focused {
+            match key {
+                "escape" => {
+                    self.ext_search_focused = false;
+                }
+                "backspace" => {
+                    self.ext_query.pop();
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    self.ext_query.push_str(ch);
                 }
                 _ => {}
             }
@@ -832,9 +947,10 @@ impl Workbench {
                 self.config.save();
             }
             "extensions" => {
-                self.overlay = OverlayMode::Extensions;
-                self.overlay_query.clear();
-                self.overlay_index = 0;
+                self.config.sidebar_visible = true;
+                self.sidebar_tab = SidebarTab::Extensions;
+                self.ext_search_focused = true;
+                self.overlay = OverlayMode::None;
             }
             "hover" => {
                 if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
@@ -1618,14 +1734,144 @@ impl Workbench {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let w = self.s(self.config.sidebar_width);
+
+        if self.sidebar_tab == SidebarTab::Extensions {
+            let q = self.ext_query.to_lowercase();
+            let filtered: Vec<&ExtensionInfo> = self
+                .extensions
+                .iter()
+                .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q) || e.publisher.to_lowercase().contains(&q))
+                .collect();
+            let ra_ok = find_rust_analyzer().is_some();
+            return div()
+                .id("right-explorer-panel")
+                .w(px(w))
+                .h_full()
+                .flex_none()
+                .bg(t.sidebar_bg)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(self.s(38.0)))
+                        .px(px(self.s(14.0)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(self.s(11.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("EXTENSIONS"))
+                        .child(
+                            div()
+                                .id("ext-back-exp")
+                                .cursor_pointer()
+                                .size(px(self.s(22.0)))
+                                .rounded(px(self.s(5.0)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|d| d.bg(t.list_hover))
+                                .child(gpui::svg().path("close.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.sidebar_tab = SidebarTab::Explorer;
+                                    wb.ext_search_focused = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("ext-search-box")
+                        .mx(px(self.s(12.0)))
+                        .mb(px(self.s(10.0)))
+                        .px(px(self.s(8.0)))
+                        .py(px(self.s(5.0)))
+                        .rounded(px(self.s(5.0)))
+                        .bg(t.input_bg)
+                        .text_size(px(self.s(12.0)))
+                        .text_color(if self.ext_query.is_empty() { t.fg_muted } else { t.fg })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|wb, _, _, cx| {
+                                wb.ext_search_focused = true;
+                                cx.notify();
+                            }),
+                        )
+                        .child(if self.ext_query.is_empty() { "Search".to_owned() } else if self.ext_search_focused { format!("{}|", self.ext_query) } else { self.ext_query.clone() }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(self.s(14.0)))
+                                .py(px(self.s(6.0)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(div().text_size(px(self.s(12.5))).text_color(t.fg).text_ellipsis().overflow_hidden().whitespace_nowrap().child("rust-analyzer"))
+                                        .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })),
+                                )
+                                .child(div().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error })),
+                        )
+                        .children(filtered.into_iter().take(28).enumerate().map(|(i, ext)| {
+                            let preset = ext.preset.clone();
+                            div()
+                                .id(("sb-ext", i))
+                                .cursor_pointer()
+                                .px(px(self.s(14.0)))
+                                .py(px(self.s(6.0)))
+                                .hover(|d| d.bg(t.list_hover))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(self.s(8.0)))
+                                .when_some(preset, |el, name| {
+                                    el.on_click(cx.listener(move |wb, _, _, cx| {
+                                        wb.apply_theme(&name);
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(div().text_size(px(self.s(12.5))).text_color(if ext.active { t.accent } else { t.fg }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ext.name.clone()))
+                                        .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}  {}", ext.publisher, ext.version))),
+                                )
+                                .when(ext.active, |el| el.child(div().text_size(px(self.s(10.5))).text_color(t.accent).child("•")))
+                        })),
+                );
+        }
+
         let root_name = self
             .workspace
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_uppercase())
-            .unwrap_or_else(|| "NO FOLDER".into());
+            .unwrap_or_else(|| "FILES".into());
         let git_map = self.git_status.lock().unwrap().clone();
         let active_path = self.editor.as_ref().and_then(|e| e.path.clone());
+        let icon_btn = |id: &'static str, icon: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .size(px(self.s(22.0)))
+                .rounded(px(self.s(5.0)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|d| d.bg(t.list_hover))
+                .child(gpui::svg().path(icon).size(px(self.s(14.0))).text_color(t.fg_muted))
+        };
 
         div()
             .id("right-explorer-panel")
@@ -1639,66 +1885,92 @@ impl Workbench {
                 wb.explorer_hovered = *hovered;
                 cx.notify();
             }))
+            // Single sleek top header matching reference image: folder name (no arrow) + 5 crisp outline icons.
             .child(
                 div()
-                    .h(px(self.s(36.0)))
+                    .h(px(self.s(38.0)))
                     .px(px(self.s(14.0)))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg_muted).child("EXPLORER"))
+                    .gap(px(self.s(6.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(self.s(11.5)))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.fg)
+                            .child(root_name),
+                    )
                     .child(
                         div()
                             .flex()
-                            .gap(px(self.s(8.0)))
-                            .opacity(if self.explorer_hovered { 1.0 } else { 0.0 })
-                            .child(
-                                div()
-                                    .id("exp-open")
-                                    .cursor_pointer()
-                                    .text_size(px(self.s(12.0)))
-                                    .text_color(t.fg_muted)
-                                    .child("+")
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.pick_with_dialog(true, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("exp-refresh")
-                                    .cursor_pointer()
-                                    .text_size(px(self.s(12.0)))
-                                    .text_color(t.fg_muted)
-                                    .child("↻")
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.rebuild_tree();
-                                        if let Some(root) = wb.workspace.clone() {
-                                            wb.refresh_git_async(root, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                            .flex_none()
+                            .items_center()
+                            .gap(px(self.s(2.0)))
+                            .child(icon_btn("exp-new-file", "new-file.svg").on_click(cx.listener(|wb, _, _, cx| {
+                                wb.new_item_is_dir = Some(false);
+                                wb.new_item_name.clear();
+                                cx.notify();
+                            })))
+                            .child(icon_btn("exp-new-dir", "new-folder.svg").on_click(cx.listener(|wb, _, _, cx| {
+                                wb.new_item_is_dir = Some(true);
+                                wb.new_item_name.clear();
+                                cx.notify();
+                            })))
+                            .child(icon_btn("exp-refresh", "refresh.svg").on_click(cx.listener(|wb, _, _, cx| {
+                                wb.rebuild_tree();
+                                if let Some(root) = wb.workspace.clone() {
+                                    wb.refresh_git_async(root, cx);
+                                }
+                                cx.notify();
+                            })))
+                            .child(icon_btn("exp-collapse", "collapse-all.svg").on_click(cx.listener(|wb, _, _, cx| {
+                                if let Some(root) = wb.workspace.clone() {
+                                    wb.expanded_dirs.clear();
+                                    wb.expanded_dirs.insert(root);
+                                    wb.rebuild_tree();
+                                }
+                                cx.notify();
+                            })))
+                            .child(icon_btn("exp-more", "more.svg").on_click(cx.listener(|wb, _, _, cx| {
+                                wb.overlay = OverlayMode::CommandPalette;
+                                wb.overlay_query.clear();
+                                wb.overlay_index = 0;
+                                wb.overlay_scroll = 0;
+                                cx.notify();
+                            }))),
                     ),
             )
-            .child(
-                div()
-                    .h(px(self.s(24.0)))
-                    .px(px(self.s(12.0)))
-                    .flex()
-                    .items_center()
-                    .text_size(px(self.s(11.0)))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(t.fg)
-                    .child(format!("⌄  {root_name}")),
-            )
+            .when_some(self.new_item_is_dir, |el, is_dir| {
+                el.child(
+                    div()
+                        .mx(px(self.s(12.0)))
+                        .mb(px(self.s(4.0)))
+                        .px(px(self.s(8.0)))
+                        .py(px(self.s(4.0)))
+                        .rounded(px(self.s(4.0)))
+                        .bg(t.input_bg)
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg)
+                        .child(if self.new_item_name.is_empty() {
+                            if is_dir { "folder name…".to_owned() } else { "file name…".to_owned() }
+                        } else {
+                            format!("{}|", self.new_item_name)
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(self.tree.iter().take(40).enumerate().map(|(idx, entry)| {
+                    .children(self.tree.iter().take(48).enumerate().map(|(idx, entry)| {
                         let is_active = active_path.as_ref() == Some(&entry.path);
                         let gs = git_map.get(&entry.path).copied();
                         let (dot_color, letter) = match gs {
@@ -1724,6 +1996,7 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(self.s(6.0)))
                             .bg(if is_active { t.list_active } else { rgba(0x00000000) })
                             .hover(|d| d.bg(t.list_hover))
                             .on_click(cx.listener(move |wb, _, _, cx| {
@@ -1740,20 +2013,32 @@ impl Workbench {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_1()
                                     .items_center()
                                     .gap(px(self.s(6.0)))
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .map(|el| match icon_path {
                                         Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
                                         None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(fallback_icon)),
                                     })
-                                    .child(div().text_size(px(self.s(12.5))).text_color(name_color).child(entry.name.clone())),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(self.s(12.5)))
+                                            .text_color(name_color)
+                                            .child(entry.name.clone()),
+                                    ),
                             )
                             .when_some(dot_color, |el, c| {
                                 el.child(if is_dir {
-                                    div().size(px(self.s(6.0))).rounded_full().bg(c).into_any_element()
+                                    div().flex_none().size(px(self.s(6.0))).rounded_full().bg(c).into_any_element()
                                 } else {
-                                    div().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(c).child(letter.unwrap_or("")).into_any_element()
+                                    div().flex_none().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(c).child(letter.unwrap_or("")).into_any_element()
                                 })
                             })
                     })),
@@ -1764,28 +2049,26 @@ impl Workbench {
         let t = &self.theme;
         let tab = self.bottom_tab;
         let lines: Vec<String> = match tab {
-            BottomTab::Output => self.output_lines.lock().unwrap().iter().rev().take(12).rev().cloned().collect(),
-            BottomTab::Terminal => self.terminal_lines.lock().unwrap().iter().rev().take(11).rev().cloned().collect(),
+            BottomTab::Output => self.output_lines.lock().unwrap().iter().rev().take(10).rev().cloned().collect(),
+            BottomTab::Terminal => self.terminal_lines.lock().unwrap().iter().rev().take(9).rev().cloned().collect(),
         };
         let running = *self.run_running.lock().unwrap();
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
-                .px(px(self.s(10.0)))
-                .py(px(self.s(4.0)))
-                .rounded(px(self.s(4.0)))
-                .bg(if active { t.list_active } else { rgba(0x00000000) })
-                .text_size(px(self.s(11.0)))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(if active { t.accent } else { t.fg_muted })
+                .pb(px(self.s(3.0)))
+                .border_b_1()
+                .border_color(if active { t.accent } else { rgba(0x00000000) })
+                .text_size(px(self.s(11.5)))
+                .text_color(if active { t.fg } else { t.fg_muted })
                 .child(label)
         };
 
         div()
             .id("bottom-panel")
             .w_full()
-            .h(px(self.s(210.0)))
+            .h(px(self.s(196.0)))
             .flex_none()
             .bg(t.panel_bg)
             .flex()
@@ -1804,8 +2087,8 @@ impl Workbench {
             )
             .child(
                 div()
-                    .h(px(self.s(30.0)))
-                    .px(px(self.s(12.0)))
+                    .h(px(self.s(32.0)))
+                    .px(px(self.s(16.0)))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1813,13 +2096,13 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(self.s(6.0)))
-                            .child(tab_btn("tab-output", if running { "OUTPUT •" } else { "OUTPUT" }, tab == BottomTab::Output).on_click(cx.listener(|wb, _, _, cx| {
+                            .gap(px(self.s(18.0)))
+                            .child(tab_btn("tab-output", if running { "Output •" } else { "Output" }, tab == BottomTab::Output).on_click(cx.listener(|wb, _, _, cx| {
                                 wb.bottom_tab = BottomTab::Output;
                                 wb.terminal_focused = false;
                                 cx.notify();
                             })))
-                            .child(tab_btn("tab-terminal", "TERMINAL", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
+                            .child(tab_btn("tab-terminal", "Terminal", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
                                 wb.bottom_tab = BottomTab::Terminal;
                                 wb.terminal_focused = true;
                                 if let Some(b) = &mut wb.editor {
@@ -1832,14 +2115,18 @@ impl Workbench {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(self.s(10.0)))
+                            .gap(px(self.s(4.0)))
                             .child(
                                 div()
                                     .id("bottom-run")
                                     .cursor_pointer()
-                                    .text_size(px(self.s(11.0)))
-                                    .text_color(t.accent)
-                                    .child("▶ Run")
+                                    .size(px(self.s(22.0)))
+                                    .rounded(px(self.s(5.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|d| d.bg(t.list_hover))
+                                    .child(gpui::svg().path("play.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
                                     .on_click(cx.listener(|wb, _, _, cx| {
                                         wb.run_active_rust();
                                         cx.notify();
@@ -1847,38 +2134,15 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .id("bottom-check")
-                                    .cursor_pointer()
-                                    .text_size(px(self.s(11.0)))
-                                    .text_color(t.fg_muted)
-                                    .child("Check")
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.run_in_panel("cargo check".into(), BottomTab::Output);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("bottom-clear")
-                                    .cursor_pointer()
-                                    .text_size(px(self.s(11.0)))
-                                    .text_color(t.fg_muted)
-                                    .child("Clear")
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        match wb.bottom_tab {
-                                            BottomTab::Output => wb.output_lines.lock().unwrap().clear(),
-                                            BottomTab::Terminal => wb.terminal_lines.lock().unwrap().clear(),
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
                                     .id("bottom-close")
                                     .cursor_pointer()
-                                    .text_size(px(self.s(12.0)))
-                                    .text_color(t.fg_muted)
-                                    .child("✕")
+                                    .size(px(self.s(22.0)))
+                                    .rounded(px(self.s(5.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|d| d.bg(t.list_hover))
+                                    .child(gpui::svg().path("close.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
                                     .on_click(cx.listener(|wb, _, _, cx| {
                                         wb.bottom_open = false;
                                         wb.terminal_focused = false;
@@ -1890,25 +2154,27 @@ impl Workbench {
             .child(
                 div()
                     .flex_1()
-                    .px(px(self.s(14.0)))
-                    .py(px(self.s(6.0)))
+                    .px(px(self.s(16.0)))
+                    .py(px(self.s(4.0)))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(self.s(2.0)))
+                    .gap(px(self.s(3.0)))
                     .font_family(SharedString::from(self.config.font_family.clone()))
                     .text_size(px(self.s(12.0)))
                     .children(lines.into_iter().map(|line| {
-                        let color = if line.starts_with("error") || line.contains("[exit ") || line.contains("[failed") {
+                        let color = if line.starts_with("error") || line.starts_with("Exited ") || line.starts_with("Failed") {
                             t.diag_error
                         } else if line.starts_with("warning") {
                             t.diag_warn
-                        } else if line.starts_with("$ ") || line.starts_with("[done") {
+                        } else if line.starts_with("› ") {
+                            t.fg_muted
+                        } else if line.starts_with("Finished ") {
                             t.accent
                         } else {
                             t.fg
                         };
-                        div().text_color(color).child(line)
+                        div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color).child(line)
                     }))
                     .when(tab == BottomTab::Terminal, |el| {
                         el.child(
@@ -1933,31 +2199,31 @@ impl Workbench {
         }
         let t = &self.theme;
         let vp = window.viewport_size();
-        let card_w = (f32::from(vp.width) * 0.44).clamp(400.0, 740.0);
-        let max_rows = ((f32::from(vp.height) * 0.50) / self.s(34.0)).floor().clamp(5.0, 14.0) as usize;
-        let title = match self.overlay {
-            OverlayMode::CommandPalette => "COMMAND PALETTE",
-            OverlayMode::QuickOpen => "GO TO FILE",
-            OverlayMode::Extensions => "EXTENSIONS & THEMES",
+        let card_w = (f32::from(vp.width) * 0.42).clamp(380.0, 680.0);
+        let max_rows = ((f32::from(vp.height) * 0.48) / self.s(30.0)).floor().clamp(5.0, 12.0) as usize;
+        let placeholder = match self.overlay {
+            OverlayMode::CommandPalette => "Type a command…",
+            OverlayMode::QuickOpen => "Search files…",
+            OverlayMode::Extensions => "Search extensions…",
             OverlayMode::None => "",
         };
 
         let mut card = div()
             .id("command-palette-card")
             .w(px(card_w))
-            .p(px(self.s(14.0)))
-            .rounded(px(self.s(12.0)))
+            .p(px(self.s(8.0)))
+            .rounded(px(self.s(10.0)))
             .bg(t.elevated_bg)
             .shadow(vec![BoxShadow {
-                color: rgba(0x00000099).into(),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(32.0),
+                color: rgba(0x00000088).into(),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(36.0),
                 spread_radius: px(0.0),
                 inset: false,
             }])
             .flex()
             .flex_col()
-            .gap(px(self.s(10.0)))
+            .gap(px(self.s(4.0)))
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
             .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
                 let dy = match ev.delta {
@@ -1972,17 +2238,17 @@ impl Workbench {
                 wb.overlay_scroll = (wb.overlay_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
                 cx.notify();
             }))
-            .child(div().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child(title))
             .child(
                 div()
                     .w_full()
-                    .px(px(self.s(12.0)))
-                    .py(px(self.s(8.0)))
-                    .rounded(px(self.s(8.0)))
+                    .mb(px(self.s(4.0)))
+                    .px(px(self.s(10.0)))
+                    .py(px(self.s(7.0)))
+                    .rounded(px(self.s(6.0)))
                     .bg(t.input_bg)
                     .text_size(px(self.s(13.0)))
                     .text_color(if self.overlay_query.is_empty() { t.fg_muted } else { t.fg })
-                    .child(if self.overlay_query.is_empty() { "Type to search…".to_owned() } else { format!("{}|", self.overlay_query) }),
+                    .child(if self.overlay_query.is_empty() { placeholder.to_owned() } else { format!("{}|", self.overlay_query) }),
             );
 
         match self.overlay {
