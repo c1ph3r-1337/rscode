@@ -1,18 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     BoxShadow, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Render, Rgba, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, rgba,
+    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Render, Rgba, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder,
+    px, rgba,
 };
 
 use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
-use crate::git::{GitState, file_timeline, scan_status};
+use crate::git::{GitState, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
 use crate::syntax::{TokenKind, closing_brace_label, main_fn_lines, sticky_headers_for, tokenize_line};
 use crate::theme::ThemePalette;
@@ -31,7 +33,12 @@ enum OverlayMode {
     CommandPalette,
     QuickOpen,
     Extensions,
-    OpenPathPrompt { is_folder: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomTab {
+    Output,
+    Terminal,
 }
 
 #[derive(Clone, Debug)]
@@ -52,8 +59,6 @@ pub struct Workbench {
     expanded_dirs: HashSet<PathBuf>,
     tree: Vec<TreeEntry>,
     git_status: Arc<Mutex<HashMap<PathBuf, GitState>>>,
-    timeline: Vec<(String, String)>,
-    timeline_expanded: bool,
     editor: Option<BufferState>,
     overlay: OverlayMode,
     overlay_query: String,
@@ -67,6 +72,13 @@ pub struct Workbench {
     extensions: Vec<ExtensionInfo>,
     header_hovered: bool,
     explorer_hovered: bool,
+    bottom_open: bool,
+    bottom_tab: BottomTab,
+    terminal_focused: bool,
+    terminal_input: String,
+    terminal_lines: Arc<Mutex<Vec<String>>>,
+    output_lines: Arc<Mutex<Vec<String>>>,
+    run_running: Arc<Mutex<bool>>,
 }
 
 impl Workbench {
@@ -82,8 +94,6 @@ impl Workbench {
             expanded_dirs: HashSet::new(),
             tree: Vec::new(),
             git_status: Arc::new(Mutex::new(HashMap::new())),
-            timeline: Vec::new(),
-            timeline_expanded: true,
             editor: None,
             overlay: OverlayMode::None,
             overlay_query: String::new(),
@@ -97,6 +107,13 @@ impl Workbench {
             extensions,
             header_hovered: false,
             explorer_hovered: false,
+            bottom_open: false,
+            bottom_tab: BottomTab::Output,
+            terminal_focused: false,
+            terminal_input: String::new(),
+            terminal_lines: Arc::new(Mutex::new(vec!["Ready. Type a command and press Enter.".into()])),
+            output_lines: Arc::new(Mutex::new(vec!["Click ▶ Run (or press F5) to build & run Rust code here.".into()])),
+            run_running: Arc::new(Mutex::new(false)),
         };
 
         if let Some(target) = initial {
@@ -110,12 +127,15 @@ impl Workbench {
             }
         }
 
-        // Fast non-blocking LSP event poller (keeps UI at 120fps without blocking startup).
+        // Fast non-blocking LSP + background Output/Terminal poller (keeps UI at 120fps).
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
+                    if wb.bottom_open || *wb.run_running.lock().unwrap() {
+                        cx.notify();
+                    }
                 });
                 if keep_going.is_err() {
                     break;
@@ -174,7 +194,6 @@ impl Workbench {
                 }
                 self.config.push_recent_file(&abs);
                 self.config.save();
-                self.timeline = file_timeline(&abs);
                 if buf.is_rust() {
                     if self.lsp.is_none()
                         && let Some(root) = self.workspace.clone()
@@ -204,7 +223,6 @@ impl Workbench {
     fn new_untitled(&mut self) {
         self.editor = Some(BufferState::default());
         self.overlay = OverlayMode::None;
-        self.timeline.clear();
     }
 
     fn start_lsp_for(&mut self, root: PathBuf) {
@@ -337,57 +355,151 @@ impl Workbench {
     }
 
     fn pick_with_dialog(&mut self, is_folder: bool, cx: &mut Context<Self>) {
-        let cmd = if is_folder {
-            Command::new("zenity").args(["--file-selection", "--directory"]).output()
-        } else {
-            Command::new("zenity").args(["--file-selection"]).output()
-        };
-        if let Ok(out) = cmd {
-            if out.status.success() {
-                let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-                if is_folder && p.is_dir() {
-                    self.open_folder(p, cx);
-                    return;
-                } else if !is_folder && p.is_file() {
-                    self.open_file(p, cx);
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-        // Fallback when zenity is unavailable: in-app path prompt.
-        self.overlay = OverlayMode::OpenPathPrompt { is_folder };
-        self.overlay_query = self.workspace.as_ref().map(|p| format!("{}/", p.display())).unwrap_or_else(|| {
-            format!("{}/", std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !is_folder,
+            directories: is_folder,
+            multiple: false,
+            prompt: Some(if is_folder { "Open Folder".into() } else { "Open File".into() }),
         });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |wb, cx| {
+                if is_folder {
+                    wb.open_folder(path, cx);
+                } else {
+                    wb.open_file(path, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn open_terminal(&mut self, run_cmd: Option<&str>) {
-        let cwd = self
-            .editor
+    fn current_cwd(&self) -> PathBuf {
+        self.editor
             .as_ref()
             .and_then(|e| e.path.as_ref())
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
             .or_else(|| self.workspace.clone())
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
-        match launch_terminal(self.config.terminal.as_deref(), &cwd, run_cmd) {
+            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
+    }
+
+    fn toggle_terminal_panel(&mut self) {
+        if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
+            self.bottom_open = false;
+            self.terminal_focused = false;
+        } else {
+            self.bottom_open = true;
+            self.bottom_tab = BottomTab::Terminal;
+            self.terminal_focused = true;
+            if let Some(buf) = &mut self.editor {
+                buf.find_focused = false;
+            }
+        }
+    }
+
+    fn open_external_kitty(&mut self) {
+        let cwd = self.current_cwd();
+        match launch_terminal(self.config.terminal.as_deref(), &cwd, None) {
             Ok(term) => self.status_toast = Some(format!("Launched {term}")),
             Err(err) => self.status_toast = Some(format!("Terminal error: {err}")),
         }
     }
 
+    fn run_in_panel(&mut self, cmd: String, target_tab: BottomTab) {
+        let cwd = self.current_cwd();
+        let lines = match target_tab {
+            BottomTab::Output => self.output_lines.clone(),
+            BottomTab::Terminal => self.terminal_lines.clone(),
+        };
+        let running = self.run_running.clone();
+        self.bottom_open = true;
+        self.bottom_tab = target_tab;
+        if target_tab == BottomTab::Output {
+            lines.lock().unwrap().clear();
+            *running.lock().unwrap() = true;
+        }
+        lines.lock().unwrap().push(format!("$ {cmd}"));
+
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = Command::new("bash")
+                .args(["-lc", &cmd])
+                .current_dir(&cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match result {
+                Ok(mut child) => {
+                    let out_lines = lines.clone();
+                    let stdout_handle = child.stdout.take().map(|stdout| {
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                let mut buf = out_lines.lock().unwrap();
+                                buf.push(line);
+                                if buf.len() > 400 {
+                                    let drain = buf.len() - 400;
+                                    buf.drain(0..drain);
+                                }
+                            }
+                        })
+                    });
+                    let err_lines = lines.clone();
+                    let stderr_handle = child.stderr.take().map(|stderr| {
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                let mut buf = err_lines.lock().unwrap();
+                                buf.push(line);
+                                if buf.len() > 400 {
+                                    let drain = buf.len() - 400;
+                                    buf.drain(0..drain);
+                                }
+                            }
+                        })
+                    });
+                    let status = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    let ms = started.elapsed().as_millis();
+                    let summary = match status {
+                        Ok(s) if s.success() => format!("[done in {ms} ms]"),
+                        Ok(s) => format!("[exit {} in {ms} ms]", s.code().unwrap_or(-1)),
+                        Err(e) => format!("[error: {e}]"),
+                    };
+                    lines.lock().unwrap().push(summary);
+                }
+                Err(e) => {
+                    lines.lock().unwrap().push(format!("[failed to start: {e}]"));
+                }
+            }
+            if target_tab == BottomTab::Output {
+                *running.lock().unwrap() = false;
+            }
+        });
+    }
+
     fn run_active_rust(&mut self) {
-        let Some(buf) = &self.editor else { return };
-        let Some(path) = &buf.path else { return };
+        let Some(buf) = &mut self.editor else { return };
+        if buf.dirty {
+            let _ = buf.save();
+        }
+        let Some(path) = buf.path.clone() else {
+            self.status_toast = Some("Save file before running".into());
+            return;
+        };
         let cmd = if self.workspace.as_ref().is_some_and(|w| w.join("Cargo.toml").is_file()) {
             "cargo run".to_owned()
         } else {
             let p = path.to_string_lossy();
             format!("rustc '{p}' -o /tmp/rscode-run && /tmp/rscode-run")
         };
-        self.open_terminal(Some(&cmd));
+        self.run_in_panel(cmd, BottomTab::Output);
     }
 
     fn notify_lsp_change(&self) {
@@ -450,7 +562,7 @@ impl Workbench {
             return;
         }
         if ctrl && (key == "`" || key == "~" || key.eq_ignore_ascii_case("j")) {
-            self.open_terminal(None);
+            self.toggle_terminal_panel();
             cx.notify();
             return;
         }
@@ -537,6 +649,31 @@ impl Workbench {
             return;
         }
 
+        // 3b. Integrated terminal input — NEVER leaks keystrokes into the code buffer!
+        if self.bottom_open && self.bottom_tab == BottomTab::Terminal && self.terminal_focused {
+            match key {
+                "escape" => self.terminal_focused = false,
+                "backspace" => {
+                    self.terminal_input.pop();
+                }
+                "enter" => {
+                    let cmd = std::mem::take(&mut self.terminal_input);
+                    let trimmed = cmd.trim();
+                    if trimmed == "clear" {
+                        self.terminal_lines.lock().unwrap().clear();
+                    } else if !trimmed.is_empty() {
+                        self.run_in_panel(trimmed.to_owned(), BottomTab::Terminal);
+                    }
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    self.terminal_input.push_str(ch);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
         // 4. Editor shortcuts & typing.
         let Some(buf) = &mut self.editor else { return };
         if ctrl && key == " " {
@@ -618,17 +755,6 @@ impl Workbench {
 
     fn execute_overlay_selection(&mut self, cx: &mut Context<Self>) {
         match self.overlay {
-            OverlayMode::OpenPathPrompt { is_folder } => {
-                let target = PathBuf::from(self.overlay_query.trim());
-                self.overlay = OverlayMode::None;
-                if is_folder && target.is_dir() {
-                    self.open_folder(target, cx);
-                } else if !is_folder && target.is_file() {
-                    self.open_file(target, cx);
-                } else {
-                    self.status_toast = Some(format!("Path not found: {}", target.display()));
-                }
-            }
             OverlayMode::QuickOpen => {
                 let matches = self.filtered_files();
                 if let Some(entry) = matches.get(self.overlay_index.min(matches.len().saturating_sub(1))) {
@@ -666,8 +792,11 @@ impl Workbench {
             "new_file" => self.new_untitled(),
             "open_file" => self.pick_with_dialog(false, cx),
             "open_folder" => self.pick_with_dialog(true, cx),
-            "terminal" => self.open_terminal(None),
+            "terminal" => self.toggle_terminal_panel(),
+            "terminal_external" => self.open_external_kitty(),
             "run_rust" => self.run_active_rust(),
+            "cargo_check" => self.run_in_panel("cargo check".into(), BottomTab::Output),
+            "cargo_test" => self.run_in_panel("cargo test".into(), BottomTab::Output),
             "find" => {
                 if let Some(buf) = &mut self.editor {
                     buf.open_find();
@@ -721,8 +850,11 @@ impl Workbench {
             ("File: New Untitled File".into(), "new_file".into()),
             ("File: Open File…".into(), "open_file".into()),
             ("File: Open Folder…".into(), "open_folder".into()),
-            ("Terminal: Open Kitty / Default Terminal".into(), "terminal".into()),
-            ("Rust: Run Active File / Cargo Run".into(), "run_rust".into()),
+            ("Terminal: Toggle Integrated Terminal (Ctrl+`)".into(), "terminal".into()),
+            ("Terminal: Open External Kitty Window".into(), "terminal_external".into()),
+            ("Rust: Run Active File / Cargo Run (F5)".into(), "run_rust".into()),
+            ("Rust: Cargo Check".into(), "cargo_check".into()),
+            ("Rust: Cargo Test".into(), "cargo_test".into()),
             ("rust-analyzer: Hover Documentation".into(), "hover".into()),
             ("rust-analyzer: Go to Definition".into(), "goto_def".into()),
             ("Editor: Find in File (Ctrl+F)".into(), "find".into()),
@@ -875,7 +1007,7 @@ impl Workbench {
                             .text_color(t.fg_muted)
                             .child(">_")
                             .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.open_terminal(None);
+                                wb.toggle_terminal_panel();
                                 cx.notify();
                             })),
                     )
@@ -906,8 +1038,6 @@ impl Workbench {
                 .py(px(self.s(9.0)))
                 .rounded(px(self.s(8.0)))
                 .bg(if accent { t.accent } else { t.elevated_bg })
-                .border_1()
-                .border_color(if accent { t.accent } else { t.border })
                 .text_size(px(self.s(13.0)))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if accent { t.editor_bg } else { t.fg })
@@ -958,8 +1088,6 @@ impl Workbench {
                         .p(px(self.s(16.0)))
                         .rounded(px(self.s(10.0)))
                         .bg(t.sidebar_bg)
-                        .border_1()
-                        .border_color(t.border)
                         .flex()
                         .flex_col()
                         .gap(px(self.s(8.0)))
@@ -1168,6 +1296,7 @@ impl Workbench {
                                 b.cursor_line = line_idx;
                                 b.cursor_col = b.lines[line_idx].len();
                             }
+                            wb.terminal_focused = false;
                             cx.notify();
                         }),
                     )
@@ -1199,8 +1328,6 @@ impl Workbench {
                 .left_0()
                 .right_0()
                 .bg(t.editor_bg)
-                .border_b_1()
-                .border_color(t.border)
                 .shadow(vec![BoxShadow {
                     color: rgba(0x00000050).into(),
                     offset: point(px(0.0), px(3.0)),
@@ -1264,8 +1391,6 @@ impl Workbench {
                 .py(px(self.s(6.0)))
                 .rounded(px(self.s(8.0)))
                 .bg(t.elevated_bg)
-                .border_1()
-                .border_color(if buf.find_focused { t.accent } else { t.border })
                 .shadow(vec![BoxShadow { color: rgba(0x00000066).into(), offset: point(px(0.0), px(6.0)), blur_radius: px(16.0), spread_radius: px(0.0), inset: false }])
                 .flex()
                 .items_center()
@@ -1362,8 +1487,6 @@ impl Workbench {
                 .p(px(self.s(10.0)))
                 .rounded(px(self.s(8.0)))
                 .bg(t.elevated_bg)
-                .border_1()
-                .border_color(t.border)
                 .text_size(px(self.s(12.0)))
                 .text_color(t.fg)
                 .child(text.chars().take(360).collect::<String>())
@@ -1378,8 +1501,6 @@ impl Workbench {
                 .p(px(self.s(6.0)))
                 .rounded(px(self.s(8.0)))
                 .bg(t.elevated_bg)
-                .border_1()
-                .border_color(t.border)
                 .flex()
                 .flex_col()
                 .children(self.completions.iter().take(8).enumerate().map(|(i, item)| {
@@ -1579,48 +1700,171 @@ impl Workbench {
                             })
                     })),
             )
-            // Collapsible TIMELINE section at bottom matching reference screenshots!
+    }
+
+    fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = &self.theme;
+        let tab = self.bottom_tab;
+        let lines: Vec<String> = match tab {
+            BottomTab::Output => self.output_lines.lock().unwrap().iter().rev().take(12).rev().cloned().collect(),
+            BottomTab::Terminal => self.terminal_lines.lock().unwrap().iter().rev().take(11).rev().cloned().collect(),
+        };
+        let running = *self.run_running.lock().unwrap();
+        let tab_btn = |id: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(self.s(10.0)))
+                .py(px(self.s(4.0)))
+                .rounded(px(self.s(4.0)))
+                .bg(if active { t.list_active } else { rgba(0x00000000) })
+                .text_size(px(self.s(11.0)))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if active { t.accent } else { t.fg_muted })
+                .child(label)
+        };
+
+        div()
+            .id("bottom-panel")
+            .w_full()
+            .h(px(self.s(210.0)))
+            .flex_none()
+            .bg(t.panel_bg)
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |wb, _, _, cx| {
+                    if wb.bottom_tab == BottomTab::Terminal {
+                        wb.terminal_focused = true;
+                        if let Some(b) = &mut wb.editor {
+                            b.find_focused = false;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
-                    .border_t_1()
-                    .border_color(t.border)
-                    .flex_none()
+                    .h(px(self.s(30.0)))
+                    .px(px(self.s(12.0)))
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .id("timeline-hdr")
-                            .cursor_pointer()
-                            .h(px(self.s(26.0)))
-                            .px(px(self.s(12.0)))
                             .flex()
                             .items_center()
                             .gap(px(self.s(6.0)))
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.timeline_expanded = !wb.timeline_expanded;
+                            .child(tab_btn("tab-output", if running { "OUTPUT •" } else { "OUTPUT" }, tab == BottomTab::Output).on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_tab = BottomTab::Output;
+                                wb.terminal_focused = false;
                                 cx.notify();
-                            }))
-                            .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child(if self.timeline_expanded { "⌄  TIMELINE" } else { "›  TIMELINE" }))
-                            .when_some(self.editor.as_ref().map(BufferState::title), |el, name| {
-                                el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(name))
-                            }),
+                            })))
+                            .child(tab_btn("tab-terminal", "TERMINAL", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_tab = BottomTab::Terminal;
+                                wb.terminal_focused = true;
+                                if let Some(b) = &mut wb.editor {
+                                    b.find_focused = false;
+                                }
+                                cx.notify();
+                            }))),
                     )
-                    .when(self.timeline_expanded, |el| {
-                        let items = if self.timeline.is_empty() {
-                            vec![("Staged Changes".to_owned(), "now".to_owned())]
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(10.0)))
+                            .child(
+                                div()
+                                    .id("bottom-run")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(11.0)))
+                                    .text_color(t.accent)
+                                    .child("▶ Run")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.run_active_rust();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("bottom-check")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(11.0)))
+                                    .text_color(t.fg_muted)
+                                    .child("Check")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.run_in_panel("cargo check".into(), BottomTab::Output);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("bottom-clear")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(11.0)))
+                                    .text_color(t.fg_muted)
+                                    .child("Clear")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        match wb.bottom_tab {
+                                            BottomTab::Output => wb.output_lines.lock().unwrap().clear(),
+                                            BottomTab::Terminal => wb.terminal_lines.lock().unwrap().clear(),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("bottom-close")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(12.0)))
+                                    .text_color(t.fg_muted)
+                                    .child("✕")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.bottom_open = false;
+                                        wb.terminal_focused = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(self.s(14.0)))
+                    .py(px(self.s(6.0)))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(self.s(2.0)))
+                    .font_family(SharedString::from(self.config.font_family.clone()))
+                    .text_size(px(self.s(12.0)))
+                    .children(lines.into_iter().map(|line| {
+                        let color = if line.starts_with("error") || line.contains("[exit ") || line.contains("[failed") {
+                            t.diag_error
+                        } else if line.starts_with("warning") {
+                            t.diag_warn
+                        } else if line.starts_with("$ ") || line.starts_with("[done") {
+                            t.accent
                         } else {
-                            self.timeline.clone()
+                            t.fg
                         };
-                        el.pb(px(self.s(8.0))).children(items.into_iter().take(4).map(|(msg, when)| {
+                        div().text_color(color).child(line)
+                    }))
+                    .when(tab == BottomTab::Terminal, |el| {
+                        el.child(
                             div()
-                                .h(px(self.s(22.0)))
-                                .px(px(self.s(18.0)))
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(format!("○ {msg}")))
-                                .child(div().text_size(px(self.s(10.5))).text_color(t.line_number).child(when))
-                        }))
+                                .gap(px(self.s(6.0)))
+                                .child(div().text_color(t.accent).child("❯"))
+                                .child(
+                                    div()
+                                        .text_color(t.fg)
+                                        .child(if self.terminal_focused { format!("{}|", self.terminal_input) } else { self.terminal_input.clone() }),
+                                ),
+                        )
                     }),
             )
     }
@@ -1634,8 +1878,6 @@ impl Workbench {
             OverlayMode::CommandPalette => "COMMAND PALETTE",
             OverlayMode::QuickOpen => "GO TO FILE",
             OverlayMode::Extensions => "EXTENSIONS & THEMES",
-            OverlayMode::OpenPathPrompt { is_folder: true } => "OPEN FOLDER PATH",
-            OverlayMode::OpenPathPrompt { is_folder: false } => "OPEN FILE PATH",
             OverlayMode::None => "",
         };
 
@@ -1645,8 +1887,6 @@ impl Workbench {
             .p(px(self.s(14.0)))
             .rounded(px(self.s(12.0)))
             .bg(t.elevated_bg)
-            .border_1()
-            .border_color(t.border)
             .shadow(vec![BoxShadow {
                 color: rgba(0x00000099).into(),
                 offset: point(px(0.0), px(12.0)),
@@ -1666,8 +1906,6 @@ impl Workbench {
                     .py(px(self.s(8.0)))
                     .rounded(px(self.s(8.0)))
                     .bg(t.input_bg)
-                    .border_1()
-                    .border_color(t.accent)
                     .text_size(px(self.s(13.0)))
                     .text_color(if self.overlay_query.is_empty() { t.fg_muted } else { t.fg })
                     .child(if self.overlay_query.is_empty() { "Type to search…".to_owned() } else { format!("{}|", self.overlay_query) }),
@@ -1728,8 +1966,6 @@ impl Workbench {
                             .py(px(self.s(7.0)))
                             .rounded(px(self.s(6.0)))
                             .bg(t.sidebar_bg)
-                            .border_1()
-                            .border_color(t.border)
                             .flex()
                             .justify_between()
                             .child(div().text_size(px(self.s(12.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("rust-analyzer LSP"))
@@ -1764,8 +2000,6 @@ impl Workbench {
                                         .py(px(self.s(4.0)))
                                         .rounded(px(self.s(5.0)))
                                         .bg(if ext.active { t.accent } else { t.input_bg })
-                                        .border_1()
-                                        .border_color(t.border)
                                         .text_size(px(self.s(11.0)))
                                         .text_color(if ext.active { t.editor_bg } else { t.fg })
                                         .child(if ext.active { "Active" } else { "Apply" })
@@ -1776,9 +2010,6 @@ impl Workbench {
                                 )
                             })
                     }));
-            }
-            OverlayMode::OpenPathPrompt { .. } => {
-                card = card.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child("Press Enter to open, Esc to cancel."));
             }
             OverlayMode::None => {}
         }
@@ -1857,15 +2088,24 @@ impl Render for Workbench {
             Some(buf) => self.render_editor(buf, cx).into_any_element(),
             None => self.render_greeter(cx).into_any_element(),
         };
-        let body = if show_sidebar {
+        let main_column = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.render_header(cx))
+            .child(div().flex_1().min_h_0().flex().child(main_area))
+            .when(self.bottom_open, |el| el.child(self.render_bottom_panel(cx)));
+        let root_row = if show_sidebar {
             let side = self.render_sidebar(cx);
             if self.config.sidebar_right {
-                div().flex_1().min_h_0().flex().child(main_area).child(side)
+                div().flex_1().min_h_0().flex().child(main_column).child(side)
             } else {
-                div().flex_1().min_h_0().flex().child(side).child(main_area)
+                div().flex_1().min_h_0().flex().child(side).child(main_column)
             }
         } else {
-            div().flex_1().min_h_0().flex().child(main_area)
+            div().flex_1().min_h_0().flex().child(main_column)
         };
 
         div()
@@ -1878,8 +2118,7 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(self.render_header(cx))
-            .child(body)
+            .child(root_row)
             .children(self.render_overlay(cx))
     }
 }
