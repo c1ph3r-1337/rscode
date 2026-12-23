@@ -1158,7 +1158,7 @@ impl Workbench {
                                     wb.open_folder(open.clone(), cx);
                                     cx.notify();
                                 }))
-                                .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(format!("▸ {label}")))
+                                .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(label))
                                 .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(full))
                         }))
                         .children(recent_files.into_iter().take(4).enumerate().map(|(i, p)| {
