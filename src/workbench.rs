@@ -1114,6 +1114,37 @@ impl Workbench {
         }
     }
 
+    fn bracket_color(depth: usize) -> Rgba {
+        match depth % 3 {
+            0 => rgba(0xffd700ff), // Gold (VS Code bracket depth 0)
+            1 => rgba(0xda70d6ff), // Orchid / pink-magenta (VS Code bracket depth 1)
+            _ => rgba(0x179fffff), // Sky blue (VS Code bracket depth 2)
+        }
+    }
+
+    fn colorize_brackets(tokens: Vec<(String, Rgba, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool)> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (text, color, italic) in tokens {
+            let is_bracket_run = !text.is_empty() && text.chars().all(|c| "(){}[]".contains(c));
+            if is_bracket_run {
+                for ch in text.chars() {
+                    let c = if matches!(ch, '(' | '{' | '[') {
+                        let col = Self::bracket_color(*depth);
+                        *depth += 1;
+                        col
+                    } else {
+                        *depth = depth.saturating_sub(1);
+                        Self::bracket_color(*depth)
+                    };
+                    out.push((ch.to_string(), c, false));
+                }
+            } else {
+                out.push((text, color, italic));
+            }
+        }
+        out
+    }
+
     fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool)> {
         if sem_spans.is_empty() {
             return tokenize_line(line)
@@ -1403,6 +1434,40 @@ impl Workbench {
         };
         let find_active = buf.find_matches.get(buf.find_active);
 
+        let mut bracket_depths = vec![0usize; buf.lines.len()];
+        let mut running_depth = 0usize;
+        for (idx, line) in buf.lines.iter().enumerate() {
+            bracket_depths[idx] = running_depth;
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let mut in_str = false;
+            let mut esc = false;
+            for ch in line.chars() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if ch == '\\' && in_str {
+                    esc = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = !in_str;
+                    continue;
+                }
+                if in_str {
+                    continue;
+                }
+                if matches!(ch, '(' | '{' | '[') {
+                    running_depth += 1;
+                } else if matches!(ch, ')' | '}' | ']') {
+                    running_depth = running_depth.saturating_sub(1);
+                }
+            }
+        }
+
         let mut rows = div().flex_1().flex().flex_col().overflow_hidden().pt(px(if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 }));
         for line_idx in start..end {
             let line = &buf.lines[line_idx];
@@ -1440,7 +1505,8 @@ impl Workbench {
             }
 
             let line_sem = sem_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
-            let tokens = self.render_line_tokens(line, line_sem);
+            let mut bdepth = bracket_depths.get(line_idx).copied().unwrap_or(0);
+            let tokens = Self::colorize_brackets(self.render_line_tokens(line, line_sem), &mut bdepth);
             let mut code_row = div()
                 .relative()
                 .flex()
