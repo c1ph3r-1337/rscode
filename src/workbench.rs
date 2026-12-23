@@ -115,6 +115,8 @@ pub struct Workbench {
     output_cursor: usize,
     run_running: Arc<Mutex<bool>>,
     run_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    run_gen: Arc<Mutex<u64>>,
+    run_pgid: Arc<Mutex<Option<u32>>>,
     resizing_sidebar: bool,
     sidebar_tab: SidebarTab,
     ext_query: String,
@@ -182,6 +184,8 @@ impl Workbench {
             output_cursor: 0,
             run_running: Arc::new(Mutex::new(false)),
             run_stdin: Arc::new(Mutex::new(None)),
+            run_gen: Arc::new(Mutex::new(0)),
+            run_pgid: Arc::new(Mutex::new(None)),
             resizing_sidebar: false,
             sidebar_tab: SidebarTab::Explorer,
             ext_query: String::new(),
@@ -768,15 +772,32 @@ impl Workbench {
         }
     }
 
+    fn stop_running_process(&self) {
+        *self.run_gen.lock().unwrap() += 1;
+        *self.run_stdin.lock().unwrap() = None;
+        if let Some(pgid) = self.run_pgid.lock().unwrap().take() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pgid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        *self.run_running.lock().unwrap() = false;
+    }
+
     fn run_in_panel(&mut self, cmd: String, target_tab: BottomTab) {
+        self.run_in_panel_cwd(cmd, target_tab, None);
+    }
+
+    fn run_in_panel_cwd(&mut self, cmd: String, target_tab: BottomTab, cwd_override: Option<PathBuf>) {
         match target_tab {
             BottomTab::Terminal => self.terminal_scroll = 0,
             BottomTab::Output => self.output_scroll = 0,
         }
-        let mut cwd = match target_tab {
+        let mut cwd = cwd_override.unwrap_or_else(|| match target_tab {
             BottomTab::Terminal => self.terminal_cwd.clone().unwrap_or_else(|| self.current_cwd()),
             BottomTab::Output => self.current_cwd(),
-        };
+        });
         // Handle `cd <path>` instantaneously without spawning a subshell!
         if target_tab == BottomTab::Terminal
             && let Some(arg) = cmd.trim().strip_prefix("cd")
@@ -800,6 +821,17 @@ impl Workbench {
             }
             return;
         }
+        // Kill any previous running process group cleanly so a new program always runs immediately!
+        if *self.run_running.lock().unwrap() {
+            self.stop_running_process();
+        }
+        let my_gen = {
+            let mut g = self.run_gen.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        let gen_slot = self.run_gen.clone();
+        let pgid_slot = self.run_pgid.clone();
         let lines = match target_tab {
             BottomTab::Output => self.output_lines.clone(),
             BottomTab::Terminal => self.terminal_lines.clone(),
@@ -822,26 +854,37 @@ impl Workbench {
         lines.lock().unwrap().push(format!("› {cmd}"));
 
         std::thread::spawn(move || {
+            use std::os::unix::process::CommandExt;
             let started = std::time::Instant::now();
-            // Fast non-login shell (`--noprofile --norc`) skips slow .bashrc/nvm startup (~200-800ms -> <3ms!).
+            // Fast non-login shell (`--noprofile --norc`) in its own process group so killing stops cargo + child binary.
             let result = Command::new("bash")
                 .args(["--noprofile", "--norc", "-c", &cmd])
                 .current_dir(&cwd)
+                .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn();
             match result {
                 Ok(mut child) => {
-                    *stdin_slot.lock().unwrap() = child.stdin.take();
+                    let is_current = || *gen_slot.lock().unwrap() == my_gen;
+                    if is_current() {
+                        *pgid_slot.lock().unwrap() = Some(child.id());
+                        *stdin_slot.lock().unwrap() = child.stdin.take();
+                    } else {
+                        let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
+                        let _ = child.wait();
+                        return;
+                    }
                     let out_lines = lines.clone();
+                    let out_gen = gen_slot.clone();
                     let stdout_handle = child.stdout.take().map(|mut stdout| {
                         std::thread::spawn(move || {
                             // Stream chunks so prompts without trailing `\n` (e.g. `print!`) appear immediately!
                             let mut buf_bytes = [0u8; 1024];
                             let mut partial = String::new();
                             while let Ok(n) = stdout.read(&mut buf_bytes) {
-                                if n == 0 {
+                                if n == 0 || *out_gen.lock().unwrap() != my_gen {
                                     break;
                                 }
                                 let chunk = String::from_utf8_lossy(&buf_bytes[..n]);
@@ -878,9 +921,13 @@ impl Workbench {
                         })
                     });
                     let err_lines = lines.clone();
+                    let err_gen = gen_slot.clone();
                     let stderr_handle = child.stderr.take().map(|stderr| {
                         std::thread::spawn(move || {
                             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                if *err_gen.lock().unwrap() != my_gen {
+                                    break;
+                                }
                                 let mut buf = err_lines.lock().unwrap();
                                 buf.push(line);
                                 if buf.len() > 400 {
@@ -891,13 +938,17 @@ impl Workbench {
                         })
                     });
                     let status = child.wait();
-                    *stdin_slot.lock().unwrap() = None;
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
+                    if !is_current() {
+                        return;
+                    }
+                    *pgid_slot.lock().unwrap() = None;
+                    *stdin_slot.lock().unwrap() = None;
                     let ms = started.elapsed().as_millis();
                     if target_tab == BottomTab::Output || !status.as_ref().is_ok_and(|s| s.success()) {
                         let summary = match status {
@@ -909,11 +960,17 @@ impl Workbench {
                     }
                 }
                 Err(e) => {
+                    if *gen_slot.lock().unwrap() != my_gen {
+                        return;
+                    }
+                    *pgid_slot.lock().unwrap() = None;
                     *stdin_slot.lock().unwrap() = None;
                     lines.lock().unwrap().push(format!("Failed to start: {e}"));
                 }
             }
-            *running.lock().unwrap() = false;
+            if *gen_slot.lock().unwrap() == my_gen {
+                *running.lock().unwrap() = false;
+            }
         });
     }
 
@@ -926,13 +983,14 @@ impl Workbench {
             self.status_toast = Some("Save file before running".into());
             return;
         };
-        let cmd = if self.workspace.as_ref().is_some_and(|w| w.join("Cargo.toml").is_file()) {
-            "cargo run".to_owned()
+        if let Some(cargo_root) = find_cargo_root(&path) {
+            self.run_in_panel_cwd("cargo run".to_owned(), BottomTab::Output, Some(cargo_root));
         } else {
             let p = path.to_string_lossy();
-            format!("rustc '{p}' -o /tmp/rscode-run && /tmp/rscode-run")
-        };
-        self.run_in_panel(cmd, BottomTab::Output);
+            let bin = format!("/tmp/rscode-run-{}", std::process::id());
+            let cmd = format!("rustc '{p}' -o '{bin}' && '{bin}'");
+            self.run_in_panel_cwd(cmd, BottomTab::Output, path.parent().map(Path::to_path_buf));
+        }
     }
 
     fn notify_lsp_change(&self) {
@@ -3777,6 +3835,7 @@ impl Workbench {
                                     .hover(|d| d.bg(t.list_hover))
                                     .child(gpui::svg().path("close.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
                                     .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.stop_running_process();
                                         wb.bottom_open = false;
                                         wb.terminal_focused = false;
                                         wb.output_focused = false;
