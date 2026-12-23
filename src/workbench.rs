@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
-use crate::git::{GitState, scan_status};
+use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
 use crate::syntax::{TokenKind, closing_brace_label, main_fn_lines, sticky_headers_for, tokenize_line};
 use crate::theme::ThemePalette;
@@ -79,6 +79,7 @@ pub struct Workbench {
     expanded_dirs: HashSet<PathBuf>,
     tree: Vec<TreeEntry>,
     git_status: Arc<Mutex<HashMap<PathBuf, GitState>>>,
+    git_diff: Arc<Mutex<(Option<PathBuf>, HashMap<usize, GitState>)>>,
     editor: Option<BufferState>,
     overlay: OverlayMode,
     overlay_query: String,
@@ -130,6 +131,7 @@ impl Workbench {
             expanded_dirs: HashSet::new(),
             tree: Vec::new(),
             git_status: Arc::new(Mutex::new(HashMap::new())),
+            git_diff: Arc::new(Mutex::new((None, HashMap::new()))),
             editor: None,
             overlay: OverlayMode::None,
             overlay_query: String::new(),
@@ -272,6 +274,7 @@ impl Workbench {
                 self.completions.clear();
                 self.code_actions.clear();
                 self.overlay = OverlayMode::None;
+                self.refresh_diff_async(abs, cx);
                 cx.notify();
             }
             Err(err) => {
@@ -383,6 +386,19 @@ impl Workbench {
         let bg = cx.background_executor().spawn(async move {
             let map = scan_status(&root);
             *slot.lock().unwrap() = map;
+        });
+        cx.spawn(async move |this, cx| {
+            bg.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn refresh_diff_async(&self, file: PathBuf, cx: &mut Context<Self>) {
+        let slot = self.git_diff.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let map = file_diff_lines(&file);
+            *slot.lock().unwrap() = (Some(file), map);
         });
         cx.spawn(async move |this, cx| {
             bg.await;
@@ -880,10 +896,13 @@ impl Workbench {
                 let path = buf.path.clone();
                 let text = buf.text();
                 self.status_toast = Some("Saved".into());
-                if let (Some(client), Some(p)) = (&self.lsp, path)
+                if let (Some(client), Some(p)) = (&self.lsp, path.clone())
                     && p.extension().is_some_and(|e| e == "rs")
                 {
                     client.did_save(&p, &text);
+                }
+                if let Some(p) = path {
+                    self.refresh_diff_async(p, cx);
                 }
                 if let Some(root) = self.workspace.clone() {
                     self.refresh_git_async(root, cx);
@@ -1792,6 +1811,67 @@ impl Workbench {
             }
         }
         let find_active_bg = rgba(0xea7a2288);
+        let diff_map: HashMap<usize, GitState> = {
+            let guard = self.git_diff.lock().unwrap();
+            if guard.0.as_ref() == buf.path.as_ref() && buf.path.is_some() {
+                guard.1.clone()
+            } else {
+                HashMap::new()
+            }
+        };
+
+        // Compute bracket pair spans (`{}` / `()` / `[]`) for vertical bracket pair guides.
+        let mut bracket_spans: Vec<(usize, usize, usize)> = Vec::new(); // (open_line, close_line, indent_col)
+        let mut bracket_stack: Vec<(usize, usize)> = Vec::new(); // (open_line, indent_col)
+        for (idx, line) in buf.lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum();
+            let mut in_str = false;
+            let mut esc = false;
+            for ch in line.chars() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if ch == '\\' && in_str {
+                    esc = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = !in_str;
+                    continue;
+                }
+                if in_str {
+                    continue;
+                }
+                if matches!(ch, '(' | '{' | '[') {
+                    bracket_stack.push((idx, indent_col));
+                } else if matches!(ch, ')' | '}' | ']')
+                    && let Some((open_line, open_col)) = bracket_stack.pop()
+                    && idx > open_line
+                {
+                    bracket_spans.push((open_line, idx, open_col));
+                }
+            }
+        }
+        // Unclosed outer scopes (e.g. while typing) extend to end of file so guide stays visible.
+        let last_line = buf.lines.len();
+        for (open_line, open_col) in bracket_stack {
+            if last_line > open_line {
+                bracket_spans.push((open_line, last_line, open_col));
+            }
+        }
+        // Innermost bracket pair enclosing the cursor gets the crisp active guide color.
+        let active_span = bracket_spans
+            .iter()
+            .filter(|(ol, cl, _)| *ol <= buf.cursor_line && buf.cursor_line <= *cl)
+            .min_by_key(|(ol, cl, _)| cl.saturating_sub(*ol))
+            .copied();
+        let active_guide_color = Rgba { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.45 };
+        let inactive_guide_color = Rgba { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.14 };
 
         let mut bracket_depths = vec![0usize; buf.lines.len()];
         let mut running_depth = 0usize;
@@ -1877,6 +1957,31 @@ impl Workbench {
                 .text_size(px(font_sz))
                 .font_family(SharedString::from(self.config.font_family.clone()));
 
+            // Vertical bracket pair guide lines (`open_line < line_idx < close_line`).
+            let mut drawn_cols: Vec<(usize, bool)> = Vec::new();
+            for &(ol, cl, col_chars) in &bracket_spans {
+                if ol < line_idx && line_idx < cl {
+                    let is_act = active_span == Some((ol, cl, col_chars));
+                    if let Some(existing) = drawn_cols.iter_mut().find(|(c, _)| *c == col_chars) {
+                        existing.1 |= is_act;
+                    } else {
+                        drawn_cols.push((col_chars, is_act));
+                    }
+                }
+            }
+            for (col_chars, is_act) in drawn_cols {
+                let gx = self.s(12.0) + col_chars as f32 * font_sz * 0.56;
+                code_row = code_row.child(
+                    div()
+                        .absolute()
+                        .left(px(gx))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(1.0))
+                        .bg(if is_act { active_guide_color } else { inactive_guide_color }),
+                );
+            }
+
             // Draw crisp green vertical caret at approximate column position.
             if is_cursor_line && !buf.find_focused && self.overlay == OverlayMode::None {
                 let before = &line[..buf.cursor_col.min(line.len())];
@@ -1948,6 +2053,11 @@ impl Workbench {
                 );
             }
 
+            let ruler_color = diff_map.get(&line_idx).copied().map(|gs| match gs {
+                GitState::Added | GitState::Untracked => t.git_added,
+                GitState::Modified => t.git_modified,
+                GitState::Deleted => t.git_deleted,
+            });
             rows = rows.child(
                 div()
                     .id(("ed-line", line_idx))
@@ -1984,7 +2094,40 @@ impl Workbench {
                             .text_color(if is_cursor_line { t.accent } else { t.line_number })
                             .child((line_idx + 1).to_string()),
                     )
-                    .child(code_row),
+                    .child(code_row)
+                    // Right-edge overview ruler tick (`editorOverviewRuler.addedForeground` / modified / deleted / diag).
+                    .when(ruler_color.is_some() || has_error || has_warn || !line_find_spans.is_empty(), |el| {
+                        let c = ruler_color.unwrap_or_else(|| {
+                            if has_error {
+                                t.diag_error
+                            } else if has_warn {
+                                t.diag_warn
+                            } else {
+                                t.find_match
+                            }
+                        });
+                        el.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px((line_h - self.s(3.0)) * 0.5))
+                                .w(px(self.s(11.0)))
+                                .h(px(self.s(3.0)))
+                                .bg(c),
+                        )
+                    })
+                    // Subtle cursor-position green tick matching `editorOverviewRuler.addedForeground` when no git diff is present on that line.
+                    .when(is_cursor_line && ruler_color.is_none() && !has_error && !has_warn && line_find_spans.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(px((line_h - self.s(3.0)) * 0.5))
+                                .w(px(self.s(11.0)))
+                                .h(px(self.s(3.0)))
+                                .bg(t.git_added),
+                        )
+                    }),
             );
         }
 
