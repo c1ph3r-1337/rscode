@@ -1,0 +1,573 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LspStatus {
+    Idle,
+    Starting,
+    Indexing(String),
+    Ready,
+    Error(String),
+}
+
+impl LspStatus {
+    pub fn label(&self) -> String {
+        match self {
+            LspStatus::Idle => "RA: Idle".into(),
+            LspStatus::Starting => "RA: Starting…".into(),
+            LspStatus::Indexing(msg) => format!("RA: {msg}"),
+            LspStatus::Ready => "rust-analyzer".into(),
+            LspStatus::Error(err) => format!("RA: {err}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub severity: u8, // 1=error, 2=warn, 3=info, 4=hint
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct InlayHint {
+    pub line: usize,
+    pub col: usize,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompletionItem {
+    pub label: String,
+    pub detail: Option<String>,
+    pub insert_text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub edits: Vec<(usize, usize, usize, usize, String)>, // line,col,end_line,end_col,new_text
+}
+
+#[derive(Clone, Debug)]
+pub enum LspEvent {
+    Status(LspStatus),
+    Diagnostics { uri: String, items: Vec<Diagnostic> },
+    InlayHints { uri: String, items: Vec<InlayHint> },
+    Hover { text: String, line: usize, col: usize },
+    Completions { items: Vec<CompletionItem> },
+    Definition { path: PathBuf, line: usize, col: usize },
+    CodeActions { items: Vec<CodeActionItem> },
+}
+
+pub fn find_rust_analyzer() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("rust-analyzer");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let toolchains = home.join(".rustup/toolchains");
+    if let Ok(entries) = std::fs::read_dir(toolchains) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("bin/rust-analyzer"))
+            .filter(|p| p.is_file())
+            .collect();
+        candidates.sort();
+        if let Some(best) = candidates.pop() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+pub fn file_uri(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.to_string_lossy())
+}
+
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    uri.strip_prefix("file://").map(PathBuf::from)
+}
+
+#[derive(Clone, Copy)]
+enum PendingKind {
+    Init,
+    InlayHints,
+    Hover { line: usize, col: usize },
+    Completion,
+    Definition,
+    CodeAction,
+}
+
+pub struct LspClient {
+    stdin: Arc<Mutex<ChildStdin>>,
+    child: Mutex<Child>,
+    next_id: Arc<Mutex<i64>>,
+    pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>>,
+    events_tx: mpsc::Sender<LspEvent>,
+    pub events_rx: Mutex<mpsc::Receiver<LspEvent>>,
+    version_map: Mutex<HashMap<String, i32>>,
+    pub root: PathBuf,
+    initialized: Arc<Mutex<bool>>,
+}
+
+impl LspClient {
+    pub fn start(root: &Path) -> Result<Self, String> {
+        let bin = find_rust_analyzer().ok_or_else(|| "not found in PATH".to_owned())?;
+        let mut child = Command::new(&bin)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn failed: {e}"))?;
+
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("no stdin")?));
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let (tx, rx) = mpsc::channel();
+        let pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let initialized = Arc::new(Mutex::new(false));
+        let _ = tx.send(LspEvent::Status(LspStatus::Starting));
+
+        let tx_reader = tx.clone();
+        let pending_reader = pending.clone();
+        let stdin_reader = stdin.clone();
+        let init_flag = initialized.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Some(msg) = read_lsp_message(&mut reader) {
+                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag);
+            }
+            let _ = tx_reader.send(LspEvent::Status(LspStatus::Error("exited".into())));
+        });
+
+        let client = Self {
+            stdin,
+            child: Mutex::new(child),
+            next_id: Arc::new(Mutex::new(1)),
+            pending,
+            events_tx: tx,
+            events_rx: Mutex::new(rx),
+            version_map: Mutex::new(HashMap::new()),
+            root: root.to_path_buf(),
+            initialized,
+        };
+        client.send_initialize();
+        Ok(client)
+    }
+
+    pub fn poll_events(&self) -> Vec<LspEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.events_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    fn send_json(&self, val: &Value) {
+        if let Ok(mut w) = self.stdin.lock() {
+            let _ = write_lsp_message(&mut *w, val);
+        }
+    }
+
+    fn send_request(&self, method: &str, params: Value, kind: PendingKind, uri: String) {
+        let id = {
+            let mut next = self.next_id.lock().unwrap();
+            let id = *next;
+            *next += 1;
+            id
+        };
+        self.pending.lock().unwrap().insert(id, (kind, uri));
+        self.send_json(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+
+    fn send_initialize(&self) {
+        let root_uri = file_uri(&self.root);
+        let params = json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "publishDiagnostics": { "relatedInformation": true },
+                    "inlayHint": { "dynamicRegistration": false },
+                    "hover": { "contentFormat": ["plaintext", "markdown"] },
+                    "completion": { "completionItem": { "snippetSupport": false } },
+                    "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } } },
+                    "definition": { "linkSupport": false }
+                },
+                "window": { "workDoneProgress": true }
+            },
+            "initializationOptions": {
+                "checkOnSave": true,
+                "inlayHints": {
+                    "typeHints": { "enable": true },
+                    "parameterHints": { "enable": true },
+                    "chainingHints": { "enable": true }
+                },
+                "cargo": { "buildScripts": { "enable": true } }
+            }
+        });
+        self.send_request("initialize", params, PendingKind::Init, String::new());
+    }
+
+    pub fn is_ready(&self) -> bool {
+        *self.initialized.lock().unwrap()
+    }
+
+    pub fn did_open(&self, path: &Path, text: &str) {
+        let uri = file_uri(path);
+        self.version_map.lock().unwrap().insert(uri.clone(), 1);
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": text,
+                }
+            }
+        }));
+    }
+
+    pub fn did_change(&self, path: &Path, text: &str) {
+        let uri = file_uri(path);
+        let version = {
+            let mut map = self.version_map.lock().unwrap();
+            let v = map.entry(uri.clone()).or_insert(0);
+            *v += 1;
+            *v
+        };
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }
+        }));
+    }
+
+    pub fn did_save(&self, path: &Path, text: &str) {
+        let uri = file_uri(path);
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didSave",
+            "params": {
+                "textDocument": { "uri": uri },
+                "text": text
+            }
+        }));
+    }
+
+    pub fn request_inlay_hints(&self, path: &Path, line_count: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": line_count.max(1), "character": 0 }
+            }
+        });
+        self.send_request("textDocument/inlayHint", params, PendingKind::InlayHints, uri);
+    }
+
+    pub fn request_hover(&self, path: &Path, line: usize, col: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        self.send_request(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } }),
+            PendingKind::Hover { line, col },
+            uri,
+        );
+    }
+
+    pub fn request_completion(&self, path: &Path, line: usize, col: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        self.send_request(
+            "textDocument/completion",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } }),
+            PendingKind::Completion,
+            uri,
+        );
+    }
+
+    pub fn request_definition(&self, path: &Path, line: usize, col: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        self.send_request(
+            "textDocument/definition",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } }),
+            PendingKind::Definition,
+            uri,
+        );
+    }
+
+    pub fn request_code_actions(&self, path: &Path, line: usize, col: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        self.send_request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": line, "character": col }, "end": { "line": line, "character": col } },
+                "context": { "diagnostics": [] }
+            }),
+            PendingKind::CodeAction,
+            uri,
+        );
+    }
+
+    pub fn emit_error(&self, msg: String) {
+        let _ = self.events_tx.send(LspEvent::Status(LspStatus::Error(msg)));
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn handle_message(
+    msg: Value,
+    tx: &mpsc::Sender<LspEvent>,
+    pending: &Arc<Mutex<HashMap<i64, (PendingKind, String)>>>,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    init_flag: &Arc<Mutex<bool>>,
+) {
+    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        match method {
+            "textDocument/publishDiagnostics" => {
+                let Some(params) = msg.get("params") else { return };
+                let Some(uri) = params.get("uri").and_then(Value::as_str) else { return };
+                let items = params
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| {
+                        let range = d.get("range")?;
+                        Some(Diagnostic {
+                            line: range["start"]["line"].as_u64()? as usize,
+                            col: range["start"]["character"].as_u64()? as usize,
+                            end_line: range["end"]["line"].as_u64()? as usize,
+                            end_col: range["end"]["character"].as_u64()? as usize,
+                            severity: d["severity"].as_u64().unwrap_or(1) as u8,
+                            message: d["message"].as_str().unwrap_or("").to_owned(),
+                        })
+                    })
+                    .collect();
+                let _ = tx.send(LspEvent::Diagnostics { uri: uri.to_owned(), items });
+            }
+            "$/progress" => {
+                let val = &msg["params"]["value"];
+                match val["kind"].as_str() {
+                    Some("begin") | Some("report") => {
+                        let title = val["title"].as_str().or_else(|| val["message"].as_str()).unwrap_or("Indexing…");
+                        let _ = tx.send(LspEvent::Status(LspStatus::Indexing(title.chars().take(28).collect())));
+                    }
+                    Some("end") => {
+                        let _ = tx.send(LspEvent::Status(LspStatus::Ready));
+                    }
+                    _ => {}
+                }
+            }
+            "window/workDoneProgress/create" | "client/registerCapability" | "workspace/configuration" => {
+                if let Some(id) = msg.get("id") {
+                    let reply = if method == "workspace/configuration" {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": [] })
+                    } else {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                    };
+                    if let Ok(mut w) = stdin.lock() {
+                        let _ = write_lsp_message(&mut *w, &reply);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let Some(id) = msg.get("id").and_then(Value::as_i64) else { return };
+    let Some((kind, uri)) = pending.lock().unwrap().remove(&id) else { return };
+    let result = msg.get("result").unwrap_or(&Value::Null);
+    match kind {
+        PendingKind::Init => {
+            *init_flag.lock().unwrap() = true;
+            if let Ok(mut w) = stdin.lock() {
+                let _ = write_lsp_message(&mut *w, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+            }
+            let _ = tx.send(LspEvent::Status(LspStatus::Ready));
+        }
+        PendingKind::InlayHints => {
+            let items = result
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|h| {
+                    let pos = h.get("position")?;
+                    let label = match &h["label"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect::<String>(),
+                        _ => return None,
+                    };
+                    Some(InlayHint {
+                        line: pos["line"].as_u64()? as usize,
+                        col: pos["character"].as_u64()? as usize,
+                        label,
+                    })
+                })
+                .collect();
+            let _ = tx.send(LspEvent::InlayHints { uri, items });
+        }
+        PendingKind::Hover { line, col } => {
+            let text = match &result["contents"] {
+                Value::String(s) => s.clone(),
+                Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or("").to_owned(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|item| item.as_str().or_else(|| item.get("value").and_then(Value::as_str)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if !text.trim().is_empty() {
+                let _ = tx.send(LspEvent::Hover { text: text.trim().to_owned(), line, col });
+            }
+        }
+        PendingKind::Completion => {
+            let arr = result.as_array().or_else(|| result.get("items").and_then(Value::as_array));
+            let items = arr
+                .into_iter()
+                .flatten()
+                .take(12)
+                .filter_map(|item| {
+                    let label = item["label"].as_str()?.to_owned();
+                    let insert_text = item["insertText"].as_str().unwrap_or(&label).to_owned();
+                    let detail = item["detail"].as_str().map(str::to_owned);
+                    Some(CompletionItem { label, detail, insert_text })
+                })
+                .collect();
+            let _ = tx.send(LspEvent::Completions { items });
+        }
+        PendingKind::Definition => {
+            let loc = result.as_array().and_then(|a| a.first()).unwrap_or(result);
+            let target_uri = loc.get("uri").or_else(|| loc.get("targetUri")).and_then(Value::as_str);
+            let range = loc.get("range").or_else(|| loc.get("targetSelectionRange"));
+            if let (Some(u), Some(r)) = (target_uri, range)
+                && let Some(path) = uri_to_path(u)
+            {
+                let line = r["start"]["line"].as_u64().unwrap_or(0) as usize;
+                let col = r["start"]["character"].as_u64().unwrap_or(0) as usize;
+                let _ = tx.send(LspEvent::Definition { path, line, col });
+            }
+        }
+        PendingKind::CodeAction => {
+            let items = result
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|action| {
+                    let title = action["title"].as_str()?.to_owned();
+                    let mut edits = Vec::new();
+                    if let Some(changes) = action.get("edit").and_then(|e| e.get("documentChanges")).and_then(Value::as_array) {
+                        for ch in changes {
+                            if let Some(arr) = ch.get("edits").and_then(Value::as_array) {
+                                for ed in arr {
+                                    let r = &ed["range"];
+                                    edits.push((
+                                        r["start"]["line"].as_u64().unwrap_or(0) as usize,
+                                        r["start"]["character"].as_u64().unwrap_or(0) as usize,
+                                        r["end"]["line"].as_u64().unwrap_or(0) as usize,
+                                        r["end"]["character"].as_u64().unwrap_or(0) as usize,
+                                        ed["newText"].as_str().unwrap_or("").to_owned(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Some(CodeActionItem { title, edits })
+                })
+                .collect();
+            let _ = tx.send(LspEvent::CodeActions { items });
+        }
+    }
+}
+
+pub fn write_lsp_message(writer: &mut impl Write, val: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(val)?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+pub fn read_lsp_message(reader: &mut impl BufRead) -> Option<Value> {
+    let mut content_len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(len) = trimmed.strip_prefix("Content-Length:").or_else(|| trimmed.strip_prefix("content-length:")) {
+            content_len = len.trim().parse().ok();
+        }
+    }
+    let len = content_len?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_message_round_trips_with_content_length_framing() {
+        let input = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        let mut wire = Vec::new();
+        write_lsp_message(&mut wire, &input).unwrap();
+        let parsed = read_lsp_message(&mut BufReader::new(wire.as_slice())).unwrap();
+        assert_eq!(parsed, input);
+    }
+}

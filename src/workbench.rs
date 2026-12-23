@@ -1,0 +1,1885 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    BoxShadow, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Render, Rgba, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, rgba,
+};
+
+use crate::config::{AppConfig, launch_terminal};
+use crate::editor::BufferState;
+use crate::git::{GitState, file_timeline, scan_status};
+use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
+use crate::syntax::{TokenKind, closing_brace_label, main_fn_lines, sticky_headers_for, tokenize_line};
+use crate::theme::ThemePalette;
+
+#[derive(Clone, Debug)]
+struct TreeEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayMode {
+    None,
+    CommandPalette,
+    QuickOpen,
+    Extensions,
+    OpenPathPrompt { is_folder: bool },
+}
+
+#[derive(Clone, Debug)]
+struct ExtensionInfo {
+    name: String,
+    publisher: String,
+    version: String,
+    is_theme: bool,
+    active: bool,
+    preset: Option<String>,
+}
+
+pub struct Workbench {
+    pub focus_handle: FocusHandle,
+    config: AppConfig,
+    theme: ThemePalette,
+    workspace: Option<PathBuf>,
+    expanded_dirs: HashSet<PathBuf>,
+    tree: Vec<TreeEntry>,
+    git_status: Arc<Mutex<HashMap<PathBuf, GitState>>>,
+    timeline: Vec<(String, String)>,
+    timeline_expanded: bool,
+    editor: Option<BufferState>,
+    overlay: OverlayMode,
+    overlay_query: String,
+    overlay_index: usize,
+    lsp: Option<Arc<LspClient>>,
+    lsp_status: LspStatus,
+    hover_text: Option<String>,
+    completions: Vec<CompletionItem>,
+    code_actions: Vec<CodeActionItem>,
+    status_toast: Option<String>,
+    extensions: Vec<ExtensionInfo>,
+    header_hovered: bool,
+    explorer_hovered: bool,
+}
+
+impl Workbench {
+    pub fn new(initial: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let config = AppConfig::load();
+        let theme = ThemePalette::from_name(&config.theme, &config.color_overrides);
+        let extensions = discover_extensions(&theme.name);
+        let mut wb = Self {
+            focus_handle: cx.focus_handle(),
+            config,
+            theme,
+            workspace: None,
+            expanded_dirs: HashSet::new(),
+            tree: Vec::new(),
+            git_status: Arc::new(Mutex::new(HashMap::new())),
+            timeline: Vec::new(),
+            timeline_expanded: true,
+            editor: None,
+            overlay: OverlayMode::None,
+            overlay_query: String::new(),
+            overlay_index: 0,
+            lsp: None,
+            lsp_status: LspStatus::Idle,
+            hover_text: None,
+            completions: Vec::new(),
+            code_actions: Vec::new(),
+            status_toast: None,
+            extensions,
+            header_hovered: false,
+            explorer_hovered: false,
+        };
+
+        if let Some(target) = initial {
+            if target.is_dir() {
+                wb.open_folder(target, cx);
+            } else if target.is_file() {
+                if let Some(parent) = target.parent().map(Path::to_path_buf) {
+                    wb.open_folder(parent, cx);
+                }
+                wb.open_file(target, cx);
+            }
+        }
+
+        // Fast non-blocking LSP event poller (keeps UI at 120fps without blocking startup).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let keep_going = this.update(cx, |wb, cx| {
+                    wb.drain_lsp_events(cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        wb
+    }
+
+    fn s(&self, value: f32) -> f32 {
+        (value * self.config.zoom_scale()).round()
+    }
+
+    fn apply_theme(&mut self, name: &str) {
+        self.config.theme = name.to_owned();
+        self.theme = ThemePalette::from_name(name, &self.config.color_overrides);
+        self.extensions = discover_extensions(&self.theme.name);
+        self.config.save();
+        self.status_toast = Some(format!("Theme: {name}"));
+    }
+
+    fn zoom_by(&mut self, delta: f32) {
+        self.config.zoom_level = (self.config.zoom_level + delta).clamp(-4.0, 6.0);
+        self.config.save();
+        self.status_toast = Some(format!("Zoom: {}%", (self.config.zoom_scale() * 100.0).round()));
+    }
+
+    fn zoom_reset(&mut self) {
+        self.config.zoom_level = 0.0;
+        self.config.save();
+        self.status_toast = Some("Zoom: 100%".into());
+    }
+
+    fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let abs = std::fs::canonicalize(&folder).unwrap_or(folder);
+        self.expanded_dirs.clear();
+        self.expanded_dirs.insert(abs.clone());
+        self.workspace = Some(abs.clone());
+        self.config.push_recent_folder(&abs);
+        self.config.save();
+        self.rebuild_tree();
+        self.refresh_git_async(abs.clone(), cx);
+        self.start_lsp_for(abs);
+    }
+
+    fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let abs = std::fs::canonicalize(&path).unwrap_or(path);
+        match BufferState::from_file(abs.clone()) {
+            Ok(buf) => {
+                if self.workspace.is_none()
+                    && let Some(parent) = abs.parent().map(Path::to_path_buf)
+                {
+                    self.open_folder(parent, cx);
+                }
+                self.config.push_recent_file(&abs);
+                self.config.save();
+                self.timeline = file_timeline(&abs);
+                if buf.is_rust() {
+                    if self.lsp.is_none()
+                        && let Some(root) = self.workspace.clone()
+                    {
+                        self.start_lsp_for(root);
+                    }
+                    if let Some(client) = &self.lsp {
+                        let text = buf.text();
+                        let line_count = buf.lines.len();
+                        client.did_open(&abs, &text);
+                        client.request_inlay_hints(&abs, line_count);
+                    }
+                }
+                self.editor = Some(buf);
+                self.hover_text = None;
+                self.completions.clear();
+                self.code_actions.clear();
+                self.overlay = OverlayMode::None;
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Open failed: {err}"));
+            }
+        }
+    }
+
+    fn new_untitled(&mut self) {
+        self.editor = Some(BufferState::default());
+        self.overlay = OverlayMode::None;
+        self.timeline.clear();
+    }
+
+    fn start_lsp_for(&mut self, root: PathBuf) {
+        if self.lsp.as_ref().is_some_and(|c| c.root == root) {
+            return;
+        }
+        self.lsp = None;
+        self.lsp_status = LspStatus::Starting;
+        let path_for_init = self.editor.as_ref().and_then(|e| e.path.clone().map(|p| (p, e.text())));
+        match LspClient::start(&root) {
+            Ok(client) => {
+                if let Some((path, text)) = path_for_init
+                    && path.extension().is_some_and(|e| e == "rs")
+                {
+                    client.did_open(&path, &text);
+                }
+                self.lsp = Some(Arc::new(client));
+            }
+            Err(err) => {
+                self.lsp_status = LspStatus::Error(err);
+            }
+        }
+    }
+
+    fn drain_lsp_events(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.lsp.clone() else { return };
+        let events = client.poll_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for ev in events {
+            changed = true;
+            match ev {
+                LspEvent::Status(st) => {
+                    let became_ready = st == LspStatus::Ready && self.lsp_status != LspStatus::Ready;
+                    self.lsp_status = st;
+                    if became_ready
+                        && let Some(buf) = &self.editor
+                        && let Some(path) = &buf.path
+                        && buf.is_rust()
+                    {
+                        client.request_inlay_hints(path, buf.lines.len());
+                    }
+                }
+                LspEvent::Diagnostics { uri, items } => {
+                    if let Some(buf) = &mut self.editor
+                        && let Some(p) = &buf.path
+                        && crate::lsp::file_uri(p) == uri
+                    {
+                        buf.diagnostics = items;
+                    }
+                }
+                LspEvent::InlayHints { uri, items } => {
+                    if let Some(buf) = &mut self.editor
+                        && let Some(p) = &buf.path
+                        && crate::lsp::file_uri(p) == uri
+                    {
+                        buf.inlay_hints = items;
+                    }
+                }
+                LspEvent::Hover { text, .. } => {
+                    self.hover_text = Some(text);
+                }
+                LspEvent::Completions { items } => {
+                    self.completions = items;
+                }
+                LspEvent::Definition { path, line, col } => {
+                    self.open_file(path, cx);
+                    if let Some(buf) = &mut self.editor {
+                        buf.cursor_line = line;
+                        buf.cursor_col = col;
+                        buf.clamp_cursor();
+                        buf.scroll_line = (line as f32 - 6.0).max(0.0);
+                    }
+                }
+                LspEvent::CodeActions { items } => {
+                    self.code_actions = items;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn refresh_git_async(&self, root: PathBuf, cx: &mut Context<Self>) {
+        let slot = self.git_status.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let map = scan_status(&root);
+            *slot.lock().unwrap() = map;
+        });
+        cx.spawn(async move |this, cx| {
+            bg.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn rebuild_tree(&mut self) {
+        self.tree.clear();
+        let Some(root) = self.workspace.clone() else { return };
+        self.collect_dir(&root, 0);
+    }
+
+    fn collect_dir(&mut self, dir: &Path, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else { return };
+        let mut items: Vec<(String, PathBuf, bool)> = read
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name == "target" || name == ".git" || name == "node_modules" {
+                    return None;
+                }
+                let p = e.path();
+                let is_dir = p.is_dir();
+                Some((name, p, is_dir))
+            })
+            .collect();
+        items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        for (name, path, is_dir) in items {
+            self.tree.push(TreeEntry { path: path.clone(), name, is_dir, depth });
+            if is_dir && self.expanded_dirs.contains(&path) {
+                self.collect_dir(&path, depth + 1);
+            }
+        }
+    }
+
+    fn pick_with_dialog(&mut self, is_folder: bool, cx: &mut Context<Self>) {
+        let cmd = if is_folder {
+            Command::new("zenity").args(["--file-selection", "--directory"]).output()
+        } else {
+            Command::new("zenity").args(["--file-selection"]).output()
+        };
+        if let Ok(out) = cmd {
+            if out.status.success() {
+                let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if is_folder && p.is_dir() {
+                    self.open_folder(p, cx);
+                    return;
+                } else if !is_folder && p.is_file() {
+                    self.open_file(p, cx);
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        // Fallback when zenity is unavailable: in-app path prompt.
+        self.overlay = OverlayMode::OpenPathPrompt { is_folder };
+        self.overlay_query = self.workspace.as_ref().map(|p| format!("{}/", p.display())).unwrap_or_else(|| {
+            format!("{}/", std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+        });
+    }
+
+    fn open_terminal(&mut self, run_cmd: Option<&str>) {
+        let cwd = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.workspace.clone())
+            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())));
+        match launch_terminal(self.config.terminal.as_deref(), &cwd, run_cmd) {
+            Ok(term) => self.status_toast = Some(format!("Launched {term}")),
+            Err(err) => self.status_toast = Some(format!("Terminal error: {err}")),
+        }
+    }
+
+    fn run_active_rust(&mut self) {
+        let Some(buf) = &self.editor else { return };
+        let Some(path) = &buf.path else { return };
+        let cmd = if self.workspace.as_ref().is_some_and(|w| w.join("Cargo.toml").is_file()) {
+            "cargo run".to_owned()
+        } else {
+            let p = path.to_string_lossy();
+            format!("rustc '{p}' -o /tmp/rscode-run && /tmp/rscode-run")
+        };
+        self.open_terminal(Some(&cmd));
+    }
+
+    fn notify_lsp_change(&self) {
+        if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
+            && let Some(path) = &buf.path
+            && buf.is_rust()
+        {
+            client.did_change(path, &buf.text());
+            client.request_inlay_hints(path, buf.lines.len());
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let key = ks.key.as_str();
+
+        // 1. Global shortcuts (always work).
+        if ctrl && shift && key.eq_ignore_ascii_case("p") {
+            self.overlay = OverlayMode::CommandPalette;
+            self.overlay_query.clear();
+            self.overlay_index = 0;
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("p") {
+            self.overlay = OverlayMode::QuickOpen;
+            self.overlay_query.clear();
+            self.overlay_index = 0;
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key.eq_ignore_ascii_case("x") {
+            self.overlay = OverlayMode::Extensions;
+            self.overlay_query.clear();
+            self.overlay_index = 0;
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("b") {
+            self.config.sidebar_visible = !self.config.sidebar_visible;
+            self.config.save();
+            cx.notify();
+            return;
+        }
+        if ctrl && (key == "=" || key == "+") {
+            self.zoom_by(1.0);
+            cx.notify();
+            return;
+        }
+        if ctrl && (key == "-" || key == "_") {
+            self.zoom_by(-1.0);
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "0" {
+            self.zoom_reset();
+            cx.notify();
+            return;
+        }
+        if ctrl && (key == "`" || key == "~" || key.eq_ignore_ascii_case("j")) {
+            self.open_terminal(None);
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("s") {
+            if let Some(buf) = &mut self.editor
+                && let Ok(()) = buf.save()
+            {
+                let path = buf.path.clone();
+                let text = buf.text();
+                self.status_toast = Some("Saved".into());
+                if let (Some(client), Some(p)) = (&self.lsp, path)
+                    && p.extension().is_some_and(|e| e == "rs")
+                {
+                    client.did_save(&p, &text);
+                }
+                if let Some(root) = self.workspace.clone() {
+                    self.refresh_git_async(root, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("f") {
+            if let Some(buf) = &mut self.editor {
+                buf.open_find();
+                self.overlay = OverlayMode::None;
+            }
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("o") {
+            self.pick_with_dialog(false, cx);
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key.eq_ignore_ascii_case("o") {
+            self.pick_with_dialog(true, cx);
+            cx.notify();
+            return;
+        }
+
+        // 2. Overlay input (strictly blocks editor input!).
+        if self.overlay != OverlayMode::None {
+            match key {
+                "escape" => {
+                    self.overlay = OverlayMode::None;
+                }
+                "backspace" => {
+                    self.overlay_query.pop();
+                    self.overlay_index = 0;
+                }
+                "down" => {
+                    self.overlay_index = self.overlay_index.saturating_add(1);
+                }
+                "up" => {
+                    self.overlay_index = self.overlay_index.saturating_sub(1);
+                }
+                "enter" => {
+                    self.execute_overlay_selection(cx);
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    self.overlay_query.push_str(ch);
+                    self.overlay_index = 0;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 3. Isolated Finder input — NEVER leaks keystrokes into the code buffer!
+        if self.editor.as_ref().is_some_and(|e| e.find_focused) {
+            if let Some(buf) = &mut self.editor {
+                match key {
+                    "escape" => buf.close_find(),
+                    "backspace" => buf.find_backspace(),
+                    "enter" if shift => buf.find_prev(),
+                    "enter" => buf.find_next(),
+                    _ if !ctrl && let Some(ch) = &ks.key_char => buf.find_insert_char(ch),
+                    _ => {}
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // 4. Editor shortcuts & typing.
+        let Some(buf) = &mut self.editor else { return };
+        if ctrl && key == " " {
+            if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
+                client.request_completion(p, buf.cursor_line, buf.cursor_col);
+            }
+            return;
+        }
+        if ctrl && key == "." {
+            if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
+                client.request_code_actions(p, buf.cursor_line, buf.cursor_col);
+            }
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("z") {
+            buf.undo();
+            self.notify_lsp_change();
+            cx.notify();
+            return;
+        }
+        if key == "f12" {
+            if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
+                client.request_definition(p, buf.cursor_line, buf.cursor_col);
+            }
+            return;
+        }
+        if key == "f5" {
+            self.run_active_rust();
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            self.hover_text = None;
+            self.completions.clear();
+            self.code_actions.clear();
+            if buf.find_open {
+                buf.close_find();
+            }
+            cx.notify();
+            return;
+        }
+        let mut edited = false;
+        match key {
+            "up" => buf.move_cursor(-1, 0),
+            "down" => buf.move_cursor(1, 0),
+            "left" => buf.move_cursor(0, -1),
+            "right" => buf.move_cursor(0, 1),
+            "home" => buf.cursor_col = 0,
+            "end" => buf.cursor_col = buf.lines[buf.cursor_line].len(),
+            "enter" => {
+                buf.insert_newline_indented();
+                edited = true;
+            }
+            "backspace" => {
+                buf.backspace();
+                edited = true;
+            }
+            "delete" => {
+                buf.delete_forward();
+                edited = true;
+            }
+            "tab" => {
+                buf.insert_text("    ");
+                edited = true;
+            }
+            _ if !ctrl && let Some(ch) = &ks.key_char => {
+                buf.insert_text(ch);
+                edited = true;
+            }
+            _ => {}
+        }
+        if edited {
+            self.completions.clear();
+            self.hover_text = None;
+            self.notify_lsp_change();
+        }
+        cx.notify();
+    }
+
+    fn execute_overlay_selection(&mut self, cx: &mut Context<Self>) {
+        match self.overlay {
+            OverlayMode::OpenPathPrompt { is_folder } => {
+                let target = PathBuf::from(self.overlay_query.trim());
+                self.overlay = OverlayMode::None;
+                if is_folder && target.is_dir() {
+                    self.open_folder(target, cx);
+                } else if !is_folder && target.is_file() {
+                    self.open_file(target, cx);
+                } else {
+                    self.status_toast = Some(format!("Path not found: {}", target.display()));
+                }
+            }
+            OverlayMode::QuickOpen => {
+                let matches = self.filtered_files();
+                if let Some(entry) = matches.get(self.overlay_index.min(matches.len().saturating_sub(1))) {
+                    let path = entry.path.clone();
+                    self.open_file(path, cx);
+                } else {
+                    self.overlay = OverlayMode::None;
+                }
+            }
+            OverlayMode::CommandPalette => {
+                let cmds = self.filtered_commands();
+                if let Some((_, action)) = cmds.get(self.overlay_index.min(cmds.len().saturating_sub(1))).cloned() {
+                    self.overlay = OverlayMode::None;
+                    self.run_palette_command(&action, cx);
+                }
+            }
+            OverlayMode::Extensions => {
+                let exts = self.filtered_extensions();
+                if let Some(ext) = exts.get(self.overlay_index.min(exts.len().saturating_sub(1)))
+                    && let Some(preset) = ext.preset.clone()
+                {
+                    self.apply_theme(&preset);
+                }
+            }
+            OverlayMode::None => {}
+        }
+    }
+
+    fn run_palette_command(&mut self, action: &str, cx: &mut Context<Self>) {
+        if let Some(name) = action.strip_prefix("theme:") {
+            self.apply_theme(name);
+            return;
+        }
+        match action {
+            "new_file" => self.new_untitled(),
+            "open_file" => self.pick_with_dialog(false, cx),
+            "open_folder" => self.pick_with_dialog(true, cx),
+            "terminal" => self.open_terminal(None),
+            "run_rust" => self.run_active_rust(),
+            "find" => {
+                if let Some(buf) = &mut self.editor {
+                    buf.open_find();
+                }
+            }
+            "zoom_in" => self.zoom_by(1.0),
+            "zoom_out" => self.zoom_by(-1.0),
+            "zoom_reset" => self.zoom_reset(),
+            "toggle_sidebar" => {
+                self.config.sidebar_visible = !self.config.sidebar_visible;
+                self.config.save();
+            }
+            "toggle_sticky" => {
+                self.config.sticky_scroll = !self.config.sticky_scroll;
+                self.config.save();
+            }
+            "extensions" => {
+                self.overlay = OverlayMode::Extensions;
+                self.overlay_query.clear();
+                self.overlay_index = 0;
+            }
+            "hover" => {
+                if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
+                    && let Some(p) = &buf.path
+                {
+                    client.request_hover(p, buf.cursor_line, buf.cursor_col);
+                }
+            }
+            "goto_def" => {
+                if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
+                    && let Some(p) = &buf.path
+                {
+                    client.request_definition(p, buf.cursor_line, buf.cursor_col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn filtered_files(&self) -> Vec<&TreeEntry> {
+        let q = self.overlay_query.to_lowercase();
+        self.tree
+            .iter()
+            .filter(|e| !e.is_dir && (q.is_empty() || e.name.to_lowercase().contains(&q) || e.path.to_string_lossy().to_lowercase().contains(&q)))
+            .take(12)
+            .collect()
+    }
+
+    fn filtered_commands(&self) -> Vec<(String, String)> {
+        let mut all = vec![
+            ("File: New Untitled File".into(), "new_file".into()),
+            ("File: Open File…".into(), "open_file".into()),
+            ("File: Open Folder…".into(), "open_folder".into()),
+            ("Terminal: Open Kitty / Default Terminal".into(), "terminal".into()),
+            ("Rust: Run Active File / Cargo Run".into(), "run_rust".into()),
+            ("rust-analyzer: Hover Documentation".into(), "hover".into()),
+            ("rust-analyzer: Go to Definition".into(), "goto_def".into()),
+            ("Editor: Find in File (Ctrl+F)".into(), "find".into()),
+            ("View: Toggle Sidebar (Ctrl+B)".into(), "toggle_sidebar".into()),
+            ("View: Toggle Sticky Scroll".into(), "toggle_sticky".into()),
+            ("View: Zoom In (Ctrl+Shift+=)".into(), "zoom_in".into()),
+            ("View: Zoom Out (Ctrl+Shift+-)".into(), "zoom_out".into()),
+            ("View: Reset Zoom (Ctrl+0)".into(), "zoom_reset".into()),
+            ("Extensions: Browse Themes & LSP".into(), "extensions".into()),
+        ];
+        for name in ThemePalette::preset_names() {
+            all.push((format!("Theme: {name}"), format!("theme:{name}")));
+        }
+        let q = self.overlay_query.to_lowercase();
+        all.into_iter().filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q)).take(12).collect()
+    }
+
+    fn filtered_extensions(&self) -> Vec<&ExtensionInfo> {
+        let q = self.overlay_query.to_lowercase();
+        self.extensions
+            .iter()
+            .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q) || e.publisher.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn token_color(&self, kind: TokenKind) -> Rgba {
+        let t = &self.theme;
+        match kind {
+            TokenKind::Plain => t.fg,
+            TokenKind::Keyword => t.syn_keyword,
+            TokenKind::Func => t.syn_func,
+            TokenKind::String => t.syn_string,
+            TokenKind::Comment => t.syn_comment,
+            TokenKind::Type => t.syn_type,
+            TokenKind::Number => t.syn_number,
+            TokenKind::Macro => t.syn_macro,
+            TokenKind::Punct => t.syn_punct,
+        }
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = &self.theme;
+        let h = self.s(36.0);
+        let (title, parent, git_label, git_color, is_rust) = match &self.editor {
+            Some(buf) => {
+                let gs = buf
+                    .path
+                    .as_ref()
+                    .and_then(|p| self.git_status.lock().unwrap().get(p).copied());
+                let (gl, gc) = match gs {
+                    Some(GitState::Modified) => ("M", t.git_modified),
+                    Some(GitState::Untracked) => ("U", t.git_untracked),
+                    Some(GitState::Added) => ("A", t.git_added),
+                    Some(GitState::Deleted) => ("D", t.git_deleted),
+                    None => ("", t.fg_muted),
+                };
+                let dirty = if buf.dirty { " •" } else { "" };
+                (format!("{}{dirty}", buf.title()), buf.parent_label(), gl, gc, buf.is_rust())
+            }
+            None => (String::new(), String::new(), "", t.fg_muted, false),
+        };
+        let status_text = self.lsp_status.label();
+        let show_ra = self.editor.as_ref().is_some_and(|e| e.is_rust());
+
+        div()
+            .id("window-header")
+            .relative()
+            .w_full()
+            .h(px(h))
+            .flex_none()
+            .bg(t.editor_bg)
+            .flex()
+            .items_center()
+            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                wb.header_hovered = *hovered;
+                cx.notify();
+            }))
+            // Left: subtle rust-analyzer live indicator (always visible for Rust files).
+            .child(
+                div()
+                    .pl(px(self.s(14.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(self.s(6.0)))
+                    .text_size(px(self.s(11.0)))
+                    .text_color(match &self.lsp_status {
+                        LspStatus::Ready => t.accent,
+                        LspStatus::Error(_) => t.diag_error,
+                        _ => t.fg_muted,
+                    })
+                    .when(show_ra, |el| {
+                        el.child(div().size(px(self.s(6.0))).rounded_full().bg(match &self.lsp_status {
+                            LspStatus::Ready => t.accent,
+                            LspStatus::Error(_) => t.diag_error,
+                            _ => t.git_modified,
+                        }))
+                        .child(status_text)
+                    }),
+            )
+            // Exact static horizontal center of the window — unaffected by sidebar or right actions!
+            .when(!title.is_empty(), |hdr| {
+                hdr.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(self.s(6.0)))
+                        .child(
+                            div()
+                                .text_size(px(self.s(13.0)))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_rust { rgba(0xde7a45ff) } else { t.accent })
+                                .child(if is_rust { "⚙" } else { "●" }),
+                        )
+                        .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(title))
+                        .when(!parent.is_empty(), |el| el.child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(parent)))
+                        .when(!git_label.is_empty(), |el| el.child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(git_color).child(git_label))),
+                )
+            })
+            // Right: hover-only quick actions (Run, Terminal, Extensions, Sidebar toggle).
+            .child(
+                div()
+                    .ml_auto()
+                    .pr(px(self.s(12.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(self.s(8.0)))
+                    .opacity(if self.header_hovered { 1.0 } else { 0.0 })
+                    .child(
+                        div()
+                            .id("hdr-run")
+                            .cursor_pointer()
+                            .text_size(px(self.s(12.0)))
+                            .text_color(t.accent)
+                            .child("▶ Run")
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.run_active_rust();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-term")
+                            .cursor_pointer()
+                            .text_size(px(self.s(12.0)))
+                            .text_color(t.fg_muted)
+                            .child(">_")
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.open_terminal(None);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-ext")
+                            .cursor_pointer()
+                            .text_size(px(self.s(12.0)))
+                            .text_color(t.fg_muted)
+                            .child("⊞")
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.overlay = OverlayMode::Extensions;
+                                wb.overlay_query.clear();
+                                wb.overlay_index = 0;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_greeter(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.theme;
+        let btn = |id: &'static str, label: &'static str, accent: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(self.s(18.0)))
+                .py(px(self.s(9.0)))
+                .rounded(px(self.s(8.0)))
+                .bg(if accent { t.accent } else { t.elevated_bg })
+                .border_1()
+                .border_color(if accent { t.accent } else { t.border })
+                .text_size(px(self.s(13.0)))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if accent { t.editor_bg } else { t.fg })
+                .child(label)
+        };
+
+        let recent_folders = self.config.recent_folders.clone();
+        let recent_files = self.config.recent_files.clone();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(self.s(24.0)))
+            .bg(t.editor_bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(self.s(8.0)))
+                    .child(div().text_size(px(self.s(36.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
+                    .child(div().text_size(px(self.s(14.0))).text_color(t.fg_muted).child("Native GPUI Code Editor • rust-analyzer • Kitty Terminal")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(self.s(12.0)))
+                    .child(btn("greet-open-folder", "Open Folder…", true).on_click(cx.listener(|wb, _, _, cx| {
+                        wb.pick_with_dialog(true, cx);
+                        cx.notify();
+                    })))
+                    .child(btn("greet-open-file", "Open File…", false).on_click(cx.listener(|wb, _, _, cx| {
+                        wb.pick_with_dialog(false, cx);
+                        cx.notify();
+                    })))
+                    .child(btn("greet-new-file", "New File", false).on_click(cx.listener(|wb, _, _, cx| {
+                        wb.new_untitled();
+                        cx.notify();
+                    }))),
+            )
+            .when(!recent_folders.is_empty() || !recent_files.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w(px(self.s(460.0)))
+                        .p(px(self.s(16.0)))
+                        .rounded(px(self.s(10.0)))
+                        .bg(t.sidebar_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(self.s(8.0)))
+                        .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child("RECENT"))
+                        .children(recent_folders.into_iter().take(4).enumerate().map(|(i, p)| {
+                            let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                            let full = p.display().to_string();
+                            let open = p.clone();
+                            div()
+                                .id(("recent-dir", i))
+                                .cursor_pointer()
+                                .px(px(self.s(8.0)))
+                                .py(px(self.s(5.0)))
+                                .rounded(px(self.s(6.0)))
+                                .hover(|d| d.bg(t.list_hover))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.open_folder(open.clone(), cx);
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(format!("▸ {label}")))
+                                .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(full))
+                        }))
+                        .children(recent_files.into_iter().take(4).enumerate().map(|(i, p)| {
+                            let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                            let open = p.clone();
+                            div()
+                                .id(("recent-file", i))
+                                .cursor_pointer()
+                                .px(px(self.s(8.0)))
+                                .py(px(self.s(5.0)))
+                                .rounded(px(self.s(6.0)))
+                                .hover(|d| d.bg(t.list_hover))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.open_file(open.clone(), cx);
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(px(self.s(13.0))).text_color(t.fg).child(label))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(self.s(12.0)))
+                    .text_color(t.fg_muted)
+                    .child("Ctrl+Shift+P Commands  •  Ctrl+P Files  •  Ctrl+Shift+X Extensions  •  Ctrl+` Terminal  •  Ctrl+± Zoom"),
+            )
+    }
+
+    fn render_editor(&self, buf: &BufferState, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = &self.theme;
+        let line_h = self.s(22.0);
+        let font_sz = self.s(self.config.font_size);
+        let gutter_w = self.s(48.0);
+        let start = buf.scroll_line.floor().max(0.0) as usize;
+        let visible_rows = 34usize;
+        let end = (start + visible_rows).min(buf.lines.len());
+        let main_lines = if self.config.code_lens && buf.is_rust() { main_fn_lines(&buf.lines) } else { Vec::new() };
+        let sticky = if self.config.sticky_scroll { sticky_headers_for(&buf.scopes, start, 3) } else { Vec::new() };
+
+        let diag_by_line: HashMap<usize, Vec<&crate::lsp::Diagnostic>> = {
+            let mut m: HashMap<usize, Vec<&crate::lsp::Diagnostic>> = HashMap::new();
+            for d in &buf.diagnostics {
+                m.entry(d.line).or_default().push(d);
+            }
+            m
+        };
+        let hints_by_line: HashMap<usize, Vec<&crate::lsp::InlayHint>> = {
+            let mut m: HashMap<usize, Vec<&crate::lsp::InlayHint>> = HashMap::new();
+            if self.config.inlay_hints {
+                for h in &buf.inlay_hints {
+                    m.entry(h.line).or_default().push(h);
+                }
+            }
+            m
+        };
+        let find_active = buf.find_matches.get(buf.find_active);
+
+        let mut rows = div().flex_1().flex().flex_col().overflow_hidden().pt(px(if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 }));
+        for line_idx in start..end {
+            let line = &buf.lines[line_idx];
+            let is_cursor_line = line_idx == buf.cursor_line;
+            let line_diags = diag_by_line.get(&line_idx);
+            let has_error = line_diags.is_some_and(|ds| ds.iter().any(|d| d.severity == 1));
+            let has_warn = !has_error && line_diags.is_some_and(|ds| ds.iter().any(|d| d.severity == 2));
+            let is_find_line = buf.find_open && find_active.is_some_and(|m| m.line == line_idx);
+
+            // CodeLens: `▶ Run | ⚙ Debug` right above `fn main()`.
+            if main_lines.contains(&line_idx) {
+                rows = rows.child(
+                    div()
+                        .pl(px(gutter_w + self.s(12.0)))
+                        .h(px(self.s(18.0)))
+                        .flex()
+                        .items_center()
+                        .gap(px(self.s(8.0)))
+                        .text_size(px(self.s(11.0)))
+                        .text_color(t.fg_muted)
+                        .child(
+                            div()
+                                .id(("codelens-run", line_idx))
+                                .cursor_pointer()
+                                .hover(|d| d.text_color(t.accent))
+                                .child("▶ Run")
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.run_active_rust();
+                                    cx.notify();
+                                })),
+                        )
+                        .child("|")
+                        .child(div().child("⚙ Debug")),
+                );
+            }
+
+            let tokens = tokenize_line(line);
+            let mut code_row = div()
+                .relative()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .pl(px(self.s(12.0)))
+                .when(is_find_line, |el| el.bg(t.find_match))
+                .text_size(px(font_sz))
+                .font_family(SharedString::from(self.config.font_family.clone()));
+
+            // Draw crisp green vertical caret at approximate column position.
+            if is_cursor_line && !buf.find_focused && self.overlay == OverlayMode::None {
+                let before = &line[..buf.cursor_col.min(line.len())];
+                let caret_x = self.s(12.0) + before.chars().count() as f32 * font_sz * 0.56;
+                code_row = code_row.child(
+                    div()
+                        .absolute()
+                        .left(px(caret_x))
+                        .top(px(self.s(2.0)))
+                        .h(px(line_h - self.s(4.0)))
+                        .w(px(2.0))
+                        .bg(t.accent),
+                );
+            }
+
+            for tok in tokens {
+                code_row = code_row.child(div().whitespace_nowrap().text_color(self.token_color(tok.kind)).child(tok.text));
+            }
+            if line.is_empty() {
+                code_row = code_row.child(" ");
+            }
+            // LSP inlay hints (e.g., `: u32`, parameter names).
+            if let Some(hints) = hints_by_line.get(&line_idx) {
+                for h in hints {
+                    code_row = code_row.child(
+                        div()
+                            .ml(px(self.s(6.0)))
+                            .px(px(self.s(4.0)))
+                            .rounded(px(self.s(3.0)))
+                            .bg(t.elevated_bg)
+                            .text_size(px(self.s(11.0)))
+                            .text_color(t.fg_muted)
+                            .child(h.label.clone()),
+                    );
+                }
+            }
+            // Closing-brace inlay label (`} fn main`, matching reference screenshot).
+            if self.config.closing_brace_hints
+                && let Some(label) = closing_brace_label(&buf.scopes, line_idx)
+            {
+                code_row = code_row.child(
+                    div()
+                        .ml(px(self.s(8.0)))
+                        .px(px(self.s(5.0)))
+                        .rounded(px(self.s(3.0)))
+                        .bg(rgba(0xffffff12))
+                        .text_size(px(self.s(11.0)))
+                        .text_color(t.fg_muted)
+                        .child(label.to_owned()),
+                );
+            }
+            // Inline diagnostic message.
+            if let Some(ds) = line_diags
+                && let Some(first) = ds.first()
+            {
+                code_row = code_row.child(
+                    div()
+                        .ml(px(self.s(14.0)))
+                        .text_size(px(self.s(11.0)))
+                        .text_color(if has_error { t.diag_error } else { t.diag_warn })
+                        .child(format!("  {} {}", if has_error { "●" } else { "▲" }, first.message.lines().next().unwrap_or(""))),
+                );
+            }
+
+            rows = rows.child(
+                div()
+                    .id(("ed-line", line_idx))
+                    .relative()
+                    .w_full()
+                    .h(px(line_h))
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, _: &MouseDownEvent, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.find_focused = false;
+                                b.cursor_line = line_idx;
+                                b.cursor_col = b.lines[line_idx].len();
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    // Thin left-edge cursor-line indicator (no noisy full-line wash!).
+                    .when(is_cursor_line, |el| el.child(div().absolute().left_0().top_0().bottom_0().w(px(2.0)).bg(t.accent)))
+                    // Diagnostic left-gutter underline bar
+                    .when(has_error || has_warn, |el| {
+                        el.child(div().absolute().left(px(self.s(2.0))).top_0().bottom_0().w(px(2.0)).bg(if has_error { t.diag_error } else { t.diag_warn }))
+                    })
+                    .child(
+                        div()
+                            .w(px(gutter_w))
+                            .pr(px(self.s(10.0)))
+                            .flex()
+                            .justify_end()
+                            .text_size(px(font_sz - 1.0))
+                            .text_color(if is_cursor_line { t.accent } else { t.line_number })
+                            .child((line_idx + 1).to_string()),
+                    )
+                    .child(code_row),
+            );
+        }
+
+        // Sticky Scroll overlay pinned at top of editor after scrolling past a scope header!
+        let sticky_overlay = (!sticky.is_empty()).then(|| {
+            let mut box_el = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bg(t.editor_bg)
+                .border_b_1()
+                .border_color(t.border)
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x00000050).into(),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col();
+            for scope in sticky {
+                let target_line = scope.header_line;
+                box_el = box_el.child(
+                    div()
+                        .id(("sticky-scope", target_line))
+                        .cursor_pointer()
+                        .h(px(self.s(22.0)))
+                        .flex()
+                        .items_center()
+                        .hover(|d| d.bg(t.list_hover))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.scroll_line = target_line as f32;
+                                b.cursor_line = target_line;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(gutter_w))
+                                .pr(px(self.s(10.0)))
+                                .flex()
+                                .justify_end()
+                                .text_size(px(font_sz - 1.0))
+                                .text_color(t.line_number)
+                                .child((target_line + 1).to_string()),
+                        )
+                        .child(
+                            div()
+                                .pl(px(self.s(12.0)))
+                                .flex()
+                                .text_size(px(font_sz))
+                                .children(tokenize_line(&scope.header_text).into_iter().map(|tok| {
+                                    div().whitespace_nowrap().text_color(self.token_color(tok.kind)).child(tok.text)
+                                })),
+                        ),
+                );
+            }
+            box_el
+        });
+
+        // Isolated Finder widget (top-right inside editor).
+        let find_bar = buf.find_open.then(|| {
+            let status = buf.find_status();
+            let cs = buf.find_case_sensitive;
+            div()
+                .id("finder-widget")
+                .absolute()
+                .top(px(self.s(8.0)))
+                .right(px(self.s(14.0)))
+                .px(px(self.s(10.0)))
+                .py(px(self.s(6.0)))
+                .rounded(px(self.s(8.0)))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(if buf.find_focused { t.accent } else { t.border })
+                .shadow(vec![BoxShadow { color: rgba(0x00000066).into(), offset: point(px(0.0), px(6.0)), blur_radius: px(16.0), spread_radius: px(0.0), inset: false }])
+                .flex()
+                .items_center()
+                .gap(px(self.s(8.0)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|wb, _, _, cx| {
+                        if let Some(b) = &mut wb.editor {
+                            b.find_focused = true;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .min_w(px(self.s(150.0)))
+                        .px(px(self.s(6.0)))
+                        .py(px(self.s(3.0)))
+                        .rounded(px(self.s(4.0)))
+                        .bg(t.input_bg)
+                        .text_size(px(self.s(12.0)))
+                        .text_color(if buf.find_query.is_empty() { t.fg_muted } else { t.fg })
+                        .child(if buf.find_query.is_empty() { "Find…".to_owned() } else { format!("{}|", buf.find_query) }),
+                )
+                .child(div().text_size(px(self.s(11.0))).text_color(if status == "No results" { t.diag_error } else { t.fg_muted }).child(status))
+                .child(
+                    div()
+                        .id("find-case")
+                        .cursor_pointer()
+                        .px(px(self.s(4.0)))
+                        .rounded(px(self.s(3.0)))
+                        .bg(if cs { t.accent_dim } else { rgba(0x00000000) })
+                        .text_size(px(self.s(11.0)))
+                        .text_color(if cs { t.accent } else { t.fg_muted })
+                        .child("Aa")
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.toggle_find_case();
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("find-prev")
+                        .cursor_pointer()
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg_muted)
+                        .child("↑")
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.find_prev();
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("find-next")
+                        .cursor_pointer()
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg_muted)
+                        .child("↓")
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.find_next();
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("find-close")
+                        .cursor_pointer()
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg_muted)
+                        .child("✕")
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.close_find();
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+
+        // Hover tooltip / completions / code actions popups.
+        let hover_card = self.hover_text.as_ref().map(|text| {
+            div()
+                .absolute()
+                .bottom(px(self.s(14.0)))
+                .left(px(self.s(20.0)))
+                .max_w(px(self.s(540.0)))
+                .p(px(self.s(10.0)))
+                .rounded(px(self.s(8.0)))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(self.s(12.0)))
+                .text_color(t.fg)
+                .child(text.chars().take(360).collect::<String>())
+        });
+
+        let completion_card = (!self.completions.is_empty()).then(|| {
+            div()
+                .absolute()
+                .bottom(px(self.s(14.0)))
+                .right(px(self.s(18.0)))
+                .w(px(self.s(280.0)))
+                .p(px(self.s(6.0)))
+                .rounded(px(self.s(8.0)))
+                .bg(t.elevated_bg)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .children(self.completions.iter().take(8).enumerate().map(|(i, item)| {
+                    let insert = item.insert_text.clone();
+                    div()
+                        .id(("comp-item", i))
+                        .cursor_pointer()
+                        .px(px(self.s(8.0)))
+                        .py(px(self.s(4.0)))
+                        .rounded(px(self.s(4.0)))
+                        .hover(|d| d.bg(t.list_active))
+                        .flex()
+                        .justify_between()
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            if let Some(b) = &mut wb.editor {
+                                b.insert_text(&insert);
+                            }
+                            wb.completions.clear();
+                            wb.notify_lsp_change();
+                            cx.notify();
+                        }))
+                        .child(div().text_size(px(self.s(12.0))).text_color(t.fg).child(item.label.clone()))
+                        .when_some(item.detail.clone(), |el, det| el.child(div().text_size(px(self.s(10.0))).text_color(t.fg_muted).child(det.chars().take(24).collect::<String>())))
+                }))
+        });
+
+        div()
+            .id("editor-container")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.editor_bg)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                if let Some(b) = &mut wb.editor {
+                    let dy = match ev.delta {
+                        gpui::ScrollDelta::Lines(p) => -p.y * 3.0,
+                        gpui::ScrollDelta::Pixels(p) => -f32::from(p.y) / 22.0,
+                    };
+                    let max_scroll = b.lines.len().saturating_sub(1) as f32;
+                    b.scroll_line = (b.scroll_line + dy).clamp(0.0, max_scroll);
+                    cx.notify();
+                }
+            }))
+            .child(rows)
+            .children(sticky_overlay)
+            .children(find_bar)
+            .children(hover_card)
+            .children(completion_card)
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = &self.theme;
+        let w = self.s(self.config.sidebar_width);
+        let root_name = self
+            .workspace
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| "NO FOLDER".into());
+        let git_map = self.git_status.lock().unwrap().clone();
+        let active_path = self.editor.as_ref().and_then(|e| e.path.clone());
+
+        div()
+            .id("right-explorer-panel")
+            .w(px(w))
+            .h_full()
+            .flex_none()
+            .bg(t.sidebar_bg)
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                wb.explorer_hovered = *hovered;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .h(px(self.s(36.0)))
+                    .px(px(self.s(14.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg_muted).child("EXPLORER"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(self.s(8.0)))
+                            .opacity(if self.explorer_hovered { 1.0 } else { 0.0 })
+                            .child(
+                                div()
+                                    .id("exp-open")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(12.0)))
+                                    .text_color(t.fg_muted)
+                                    .child("+")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.pick_with_dialog(true, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("exp-refresh")
+                                    .cursor_pointer()
+                                    .text_size(px(self.s(12.0)))
+                                    .text_color(t.fg_muted)
+                                    .child("↻")
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.rebuild_tree();
+                                        if let Some(root) = wb.workspace.clone() {
+                                            wb.refresh_git_async(root, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(self.s(24.0)))
+                    .px(px(self.s(12.0)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(self.s(11.0)))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(t.fg)
+                    .child(format!("⌄  {root_name}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(self.tree.iter().take(40).enumerate().map(|(idx, entry)| {
+                        let is_active = active_path.as_ref() == Some(&entry.path);
+                        let gs = git_map.get(&entry.path).copied();
+                        let (dot_color, letter) = match gs {
+                            Some(GitState::Modified) => (Some(t.git_modified), Some("M")),
+                            Some(GitState::Untracked) => (Some(t.git_untracked), Some("U")),
+                            Some(GitState::Added) => (Some(t.git_added), Some("A")),
+                            Some(GitState::Deleted) => (Some(t.git_deleted), Some("D")),
+                            None => (None, None),
+                        };
+                        let name_color = dot_color.unwrap_or(if entry.is_dir { t.fg } else { t.fg_muted });
+                        let path = entry.path.clone();
+                        let is_dir = entry.is_dir;
+                        let icon = if is_dir { "▸" } else if entry.name.ends_with(".rs") { "⚙" } else if entry.name.ends_with(".json") { "{}" } else { "•" };
+                        let icon_color = if entry.name.ends_with(".rs") {
+                            rgba(0xde7a45ff)
+                        } else if entry.name.ends_with(".json") {
+                            t.syn_type
+                        } else {
+                            t.fg_muted
+                        };
+
+                        div()
+                            .id(("tree-row", idx))
+                            .cursor_pointer()
+                            .h(px(self.s(22.0)))
+                            .pl(px(self.s(14.0 + entry.depth as f32 * 12.0)))
+                            .pr(px(self.s(12.0)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .bg(if is_active { t.list_active } else { rgba(0x00000000) })
+                            .hover(|d| d.bg(t.list_hover))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                if is_dir {
+                                    if !wb.expanded_dirs.remove(&path) {
+                                        wb.expanded_dirs.insert(path.clone());
+                                    }
+                                    wb.rebuild_tree();
+                                } else {
+                                    wb.open_file(path.clone(), cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(self.s(6.0)))
+                                    .min_w_0()
+                                    .child(div().text_size(px(self.s(11.0))).text_color(icon_color).child(icon))
+                                    .child(div().text_size(px(self.s(12.5))).text_color(name_color).child(entry.name.clone())),
+                            )
+                            .when_some(dot_color, |el, c| {
+                                el.child(if is_dir {
+                                    div().size(px(self.s(6.0))).rounded_full().bg(c).into_any_element()
+                                } else {
+                                    div().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(c).child(letter.unwrap_or("")).into_any_element()
+                                })
+                            })
+                    })),
+            )
+            // Collapsible TIMELINE section at bottom matching reference screenshots!
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("timeline-hdr")
+                            .cursor_pointer()
+                            .h(px(self.s(26.0)))
+                            .px(px(self.s(12.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(6.0)))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.timeline_expanded = !wb.timeline_expanded;
+                                cx.notify();
+                            }))
+                            .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child(if self.timeline_expanded { "⌄  TIMELINE" } else { "›  TIMELINE" }))
+                            .when_some(self.editor.as_ref().map(BufferState::title), |el, name| {
+                                el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(name))
+                            }),
+                    )
+                    .when(self.timeline_expanded, |el| {
+                        let items = if self.timeline.is_empty() {
+                            vec![("Staged Changes".to_owned(), "now".to_owned())]
+                        } else {
+                            self.timeline.clone()
+                        };
+                        el.pb(px(self.s(8.0))).children(items.into_iter().take(4).map(|(msg, when)| {
+                            div()
+                                .h(px(self.s(22.0)))
+                                .px(px(self.s(18.0)))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(self.s(12.0))).text_color(t.fg_muted).child(format!("○ {msg}")))
+                                .child(div().text_size(px(self.s(10.5))).text_color(t.line_number).child(when))
+                        }))
+                    }),
+            )
+    }
+
+    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if self.overlay == OverlayMode::None {
+            return None;
+        }
+        let t = &self.theme;
+        let title = match self.overlay {
+            OverlayMode::CommandPalette => "COMMAND PALETTE",
+            OverlayMode::QuickOpen => "GO TO FILE",
+            OverlayMode::Extensions => "EXTENSIONS & THEMES",
+            OverlayMode::OpenPathPrompt { is_folder: true } => "OPEN FOLDER PATH",
+            OverlayMode::OpenPathPrompt { is_folder: false } => "OPEN FILE PATH",
+            OverlayMode::None => "",
+        };
+
+        let mut card = div()
+            .id("command-palette-card")
+            .w(px(self.s(560.0)))
+            .p(px(self.s(14.0)))
+            .rounded(px(self.s(12.0)))
+            .bg(t.elevated_bg)
+            .border_1()
+            .border_color(t.border)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x00000099).into(),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .gap(px(self.s(10.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .child(div().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child(title))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(self.s(12.0)))
+                    .py(px(self.s(8.0)))
+                    .rounded(px(self.s(8.0)))
+                    .bg(t.input_bg)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(px(self.s(13.0)))
+                    .text_color(if self.overlay_query.is_empty() { t.fg_muted } else { t.fg })
+                    .child(if self.overlay_query.is_empty() { "Type to search…".to_owned() } else { format!("{}|", self.overlay_query) }),
+            );
+
+        match self.overlay {
+            OverlayMode::CommandPalette => {
+                let cmds = self.filtered_commands();
+                card = card.children(cmds.into_iter().enumerate().map(|(i, (label, action))| {
+                    let selected = i == self.overlay_index;
+                    div()
+                        .id(("cmd-row", i))
+                        .cursor_pointer()
+                        .px(px(self.s(10.0)))
+                        .py(px(self.s(6.0)))
+                        .rounded(px(self.s(6.0)))
+                        .bg(if selected { t.list_active } else { rgba(0x00000000) })
+                        .hover(|d| d.bg(t.list_hover))
+                        .text_size(px(self.s(13.0)))
+                        .text_color(if selected { t.accent } else { t.fg })
+                        .child(label)
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.overlay = OverlayMode::None;
+                            wb.run_palette_command(&action, cx);
+                            cx.notify();
+                        }))
+                }));
+            }
+            OverlayMode::QuickOpen => {
+                let files = self.filtered_files();
+                card = card.children(files.into_iter().enumerate().map(|(i, e)| {
+                    let selected = i == self.overlay_index;
+                    let p = e.path.clone();
+                    div()
+                        .id(("qo-row", i))
+                        .cursor_pointer()
+                        .px(px(self.s(10.0)))
+                        .py(px(self.s(6.0)))
+                        .rounded(px(self.s(6.0)))
+                        .bg(if selected { t.list_active } else { rgba(0x00000000) })
+                        .hover(|d| d.bg(t.list_hover))
+                        .flex()
+                        .justify_between()
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.open_file(p.clone(), cx);
+                            cx.notify();
+                        }))
+                        .child(div().text_size(px(self.s(13.0))).text_color(if selected { t.accent } else { t.fg }).child(e.name.clone()))
+                        .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(e.path.display().to_string()))
+                }));
+            }
+            OverlayMode::Extensions => {
+                let exts = self.filtered_extensions();
+                card = card
+                    .child(
+                        div()
+                            .px(px(self.s(10.0)))
+                            .py(px(self.s(7.0)))
+                            .rounded(px(self.s(6.0)))
+                            .bg(t.sidebar_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .justify_between()
+                            .child(div().text_size(px(self.s(12.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("rust-analyzer LSP"))
+                            .child(div().text_size(px(self.s(11.5))).text_color(if find_rust_analyzer().is_some() { t.accent } else { t.diag_error }).child(if find_rust_analyzer().is_some() { self.lsp_status.label() } else { "Not found in PATH".into() })),
+                    )
+                    .children(exts.into_iter().take(12).enumerate().map(|(i, ext)| {
+                        let preset = ext.preset.clone();
+                        div()
+                            .id(("ext-row", i))
+                            .px(px(self.s(10.0)))
+                            .py(px(self.s(7.0)))
+                            .rounded(px(self.s(6.0)))
+                            .bg(if ext.active { t.accent_dim } else { rgba(0x00000000) })
+                            .hover(|d| d.bg(t.list_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_size(px(self.s(13.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child(ext.name.clone()))
+                                    .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(format!("{} • v{}", ext.publisher, ext.version))),
+                            )
+                            .when(ext.is_theme && preset.is_some(), |el| {
+                                let name = preset.unwrap();
+                                el.child(
+                                    div()
+                                        .id(("apply-theme", i))
+                                        .cursor_pointer()
+                                        .px(px(self.s(10.0)))
+                                        .py(px(self.s(4.0)))
+                                        .rounded(px(self.s(5.0)))
+                                        .bg(if ext.active { t.accent } else { t.input_bg })
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(px(self.s(11.0)))
+                                        .text_color(if ext.active { t.editor_bg } else { t.fg })
+                                        .child(if ext.active { "Active" } else { "Apply" })
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            wb.apply_theme(&name);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                    }));
+            }
+            OverlayMode::OpenPathPrompt { .. } => {
+                card = card.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child("Press Enter to open, Esc to cancel."));
+            }
+            OverlayMode::None => {}
+        }
+
+        // Blur-only style backdrop: keeps editor colors crisp and opaque (no washed-out translucent fade!).
+        Some(
+            div()
+                .id("command-palette-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000044))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|wb, _, _, cx| {
+                        wb.overlay = OverlayMode::None;
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
+    }
+}
+
+fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
+    let mut out = Vec::new();
+    for name in ThemePalette::preset_names() {
+        out.push(ExtensionInfo {
+            name: (*name).to_owned(),
+            publisher: "Built-in Theme".into(),
+            version: "1.0.0".into(),
+            is_theme: true,
+            active: *name == active_theme,
+            preset: Some((*name).to_owned()),
+        });
+    }
+    // Also discover installed VS Code extensions (metadata only — super fast!).
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let ext_json = home.join(".vscode/extensions/extensions.json");
+    if let Ok(text) = std::fs::read_to_string(ext_json)
+        && let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(&text)
+    {
+        for e in entries.into_iter().take(20) {
+            let id = e["identifier"]["id"].as_str().unwrap_or_default();
+            let (pub_name, ext_name) = id.split_once('.').unwrap_or(("vscode", id));
+            let ver = e["version"].as_str().unwrap_or("?").to_owned();
+            if ext_name.is_empty() {
+                continue;
+            }
+            out.push(ExtensionInfo {
+                name: ext_name.to_owned(),
+                publisher: pub_name.to_owned(),
+                version: ver,
+                is_theme: false,
+                active: false,
+                preset: None,
+            });
+        }
+    }
+    out
+}
+
+impl Focusable for Workbench {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workbench {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let show_sidebar = self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some());
+        let main_area = match &self.editor {
+            Some(buf) => self.render_editor(buf, cx).into_any_element(),
+            None => self.render_greeter(cx).into_any_element(),
+        };
+        let body = if show_sidebar {
+            let side = self.render_sidebar(cx);
+            if self.config.sidebar_right {
+                div().flex_1().min_h_0().flex().child(main_area).child(side)
+            } else {
+                div().flex_1().min_h_0().flex().child(side).child(main_area)
+            }
+        } else {
+            div().flex_1().min_h_0().flex().child(main_area)
+        };
+
+        div()
+            .id("rscode-workbench")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(t.editor_bg)
+            .text_color(t.fg)
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_header(cx))
+            .child(body)
+            .children(self.render_overlay(cx))
+    }
+}

@@ -1,0 +1,404 @@
+use std::path::PathBuf;
+
+use crate::lsp::{Diagnostic, InlayHint};
+use crate::syntax::{Scope, analyze_scopes};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferState {
+    pub path: Option<PathBuf>,
+    pub lines: Vec<String>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub scroll_line: f32,
+    pub dirty: bool,
+    pub undo: Vec<(Vec<String>, usize, usize)>,
+    pub scopes: Vec<Scope>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub inlay_hints: Vec<InlayHint>,
+    // Isolated Finder state — when `find_focused` is true, editor never receives text keys.
+    pub find_open: bool,
+    pub find_focused: bool,
+    pub find_query: String,
+    pub find_case_sensitive: bool,
+    pub find_matches: Vec<FindMatch>,
+    pub find_active: usize,
+}
+
+impl Default for BufferState {
+    fn default() -> Self {
+        Self {
+            path: None,
+            lines: vec![String::new()],
+            cursor_line: 0,
+            cursor_col: 0,
+            scroll_line: 0.0,
+            dirty: false,
+            undo: Vec::new(),
+            scopes: Vec::new(),
+            diagnostics: Vec::new(),
+            inlay_hints: Vec::new(),
+            find_open: false,
+            find_focused: false,
+            find_query: String::new(),
+            find_case_sensitive: false,
+            find_matches: Vec::new(),
+            find_active: 0,
+        }
+    }
+}
+
+impl BufferState {
+    pub fn from_file(path: PathBuf) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(&path)?;
+        Ok(Self::from_text(Some(path), &text))
+    }
+
+    pub fn from_text(path: Option<PathBuf>, text: &str) -> Self {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if text.ends_with('\n') || lines.is_empty() {
+            lines.push(String::new());
+        }
+        let scopes = analyze_scopes(&lines);
+        Self { path, lines, scopes, ..Self::default() }
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+
+    pub fn parent_label(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn is_rust(&self) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e == "rs")
+    }
+
+    fn snapshot_undo(&mut self) {
+        self.undo.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some((lines, line, col)) = self.undo.pop() {
+            self.lines = lines;
+            self.cursor_line = line.min(self.lines.len().saturating_sub(1));
+            self.cursor_col = col.min(self.lines[self.cursor_line].len());
+            self.dirty = true;
+            self.refresh_derived();
+        }
+    }
+
+    pub fn refresh_derived(&mut self) {
+        self.scopes = analyze_scopes(&self.lines);
+        self.recompute_find_matches();
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if self.find_focused {
+            return;
+        }
+        self.snapshot_undo();
+        self.clamp_cursor();
+        let line = &mut self.lines[self.cursor_line];
+        let tail = line.split_off(self.cursor_col);
+        let mut parts = text.split('\n');
+        if let Some(first) = parts.next() {
+            line.push_str(first);
+        }
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            self.cursor_col = line.len();
+            line.push_str(&tail);
+        } else {
+            let mut insert_at = self.cursor_line + 1;
+            let last_idx = rest.len() - 1;
+            for (i, part) in rest.into_iter().enumerate() {
+                if i == last_idx {
+                    let new_col = part.len();
+                    self.lines.insert(insert_at, format!("{part}{tail}"));
+                    self.cursor_line = insert_at;
+                    self.cursor_col = new_col;
+                } else {
+                    self.lines.insert(insert_at, part.to_owned());
+                    insert_at += 1;
+                }
+            }
+        }
+        self.dirty = true;
+        self.refresh_derived();
+    }
+
+    pub fn insert_newline_indented(&mut self) {
+        if self.find_focused {
+            return;
+        }
+        self.clamp_cursor();
+        let cur = &self.lines[self.cursor_line];
+        let indent_len = cur.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        let mut indent = cur[..indent_len].to_owned();
+        if cur[..self.cursor_col].trim_end().ends_with('{') {
+            indent.push_str("    ");
+        }
+        self.insert_text(&format!("\n{indent}"));
+    }
+
+    pub fn backspace(&mut self) {
+        if self.find_focused {
+            return;
+        }
+        self.snapshot_undo();
+        self.clamp_cursor();
+        if self.cursor_col > 0 {
+            let prev = prev_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
+            self.lines[self.cursor_line].replace_range(prev..self.cursor_col, "");
+            self.cursor_col = prev;
+            self.dirty = true;
+            self.refresh_derived();
+        } else if self.cursor_line > 0 {
+            let cur = self.lines.remove(self.cursor_line);
+            self.cursor_line -= 1;
+            self.cursor_col = self.lines[self.cursor_line].len();
+            self.lines[self.cursor_line].push_str(&cur);
+            self.dirty = true;
+            self.refresh_derived();
+        }
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.find_focused {
+            return;
+        }
+        self.snapshot_undo();
+        self.clamp_cursor();
+        let len = self.lines[self.cursor_line].len();
+        if self.cursor_col < len {
+            let next = next_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
+            self.lines[self.cursor_line].replace_range(self.cursor_col..next, "");
+            self.dirty = true;
+            self.refresh_derived();
+        } else if self.cursor_line + 1 < self.lines.len() {
+            let next = self.lines.remove(self.cursor_line + 1);
+            self.lines[self.cursor_line].push_str(&next);
+            self.dirty = true;
+            self.refresh_derived();
+        }
+    }
+
+    pub fn move_cursor(&mut self, d_line: isize, d_col: isize) {
+        let new_line = (self.cursor_line as isize + d_line).clamp(0, self.lines.len().saturating_sub(1) as isize) as usize;
+        self.cursor_line = new_line;
+        if d_col < 0 {
+            for _ in 0..(-d_col) {
+                if self.cursor_col > 0 {
+                    self.cursor_col = prev_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
+                } else if self.cursor_line > 0 {
+                    self.cursor_line -= 1;
+                    self.cursor_col = self.lines[self.cursor_line].len();
+                }
+            }
+        } else if d_col > 0 {
+            for _ in 0..d_col {
+                let len = self.lines[self.cursor_line].len();
+                if self.cursor_col < len {
+                    self.cursor_col = next_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
+                } else if self.cursor_line + 1 < self.lines.len() {
+                    self.cursor_line += 1;
+                    self.cursor_col = 0;
+                }
+            }
+        }
+        self.clamp_cursor();
+    }
+
+    pub fn clamp_cursor(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = self.cursor_line.min(self.lines.len() - 1);
+        let len = self.lines[self.cursor_line].len();
+        self.cursor_col = self.cursor_col.min(len);
+        while self.cursor_col > 0 && !self.lines[self.cursor_line].is_char_boundary(self.cursor_col) {
+            self.cursor_col -= 1;
+        }
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if let Some(path) = &self.path {
+            std::fs::write(path, self.text())?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_focused = true;
+        self.recompute_find_matches();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_focused = false;
+    }
+
+    /// Strict key handler for the Finder: returns true when consumed so keystrokes never leak into the code buffer.
+    pub fn find_insert_char(&mut self, ch: &str) {
+        if !self.find_focused {
+            return;
+        }
+        self.find_query.push_str(ch);
+        self.find_active = 0;
+        self.recompute_find_matches();
+        self.jump_to_active_match();
+    }
+
+    pub fn find_backspace(&mut self) {
+        if !self.find_focused {
+            return;
+        }
+        self.find_query.pop();
+        self.find_active = 0;
+        self.recompute_find_matches();
+        self.jump_to_active_match();
+    }
+
+    pub fn find_next(&mut self) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.find_active = (self.find_active + 1) % self.find_matches.len();
+        self.jump_to_active_match();
+    }
+
+    pub fn find_prev(&mut self) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.find_active = (self.find_active + self.find_matches.len() - 1) % self.find_matches.len();
+        self.jump_to_active_match();
+    }
+
+    pub fn toggle_find_case(&mut self) {
+        self.find_case_sensitive = !self.find_case_sensitive;
+        self.find_active = 0;
+        self.recompute_find_matches();
+    }
+
+    pub fn recompute_find_matches(&mut self) {
+        self.find_matches.clear();
+        if self.find_query.is_empty() {
+            self.find_active = 0;
+            return;
+        }
+        let needle = if self.find_case_sensitive { self.find_query.clone() } else { self.find_query.to_lowercase() };
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            let hay = if self.find_case_sensitive { line.clone() } else { line.to_lowercase() };
+            let mut start = 0;
+            while let Some(pos) = hay[start..].find(&needle) {
+                let col = start + pos;
+                self.find_matches.push(FindMatch { line: line_idx, col, len: self.find_query.len() });
+                start = col + needle.len().max(1);
+            }
+        }
+        if self.find_active >= self.find_matches.len() {
+            self.find_active = 0;
+        }
+    }
+
+    fn jump_to_active_match(&mut self) {
+        if let Some(m) = self.find_matches.get(self.find_active) {
+            self.cursor_line = m.line;
+            self.cursor_col = m.col;
+            if (m.line as f32) < self.scroll_line || (m.line as f32) > self.scroll_line + 18.0 {
+                self.scroll_line = (m.line as f32 - 6.0).max(0.0);
+            }
+        }
+    }
+
+    pub fn find_status(&self) -> String {
+        if self.find_query.is_empty() {
+            return String::new();
+        }
+        if self.find_matches.is_empty() {
+            "No results".into()
+        } else {
+            format!("{} of {}", self.find_active + 1, self.find_matches.len())
+        }
+    }
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = (idx + 1).min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finder_focus_blocks_text_from_leaking_into_editor() {
+        let mut buf = BufferState::from_text(None, "fn main() {\n    println!(\"hi\");\n}\n");
+        let original = buf.text();
+        buf.open_find();
+        buf.find_insert_char("main");
+        // Attempt accidental editor edits while finder is focused:
+        buf.insert_text("LEAK");
+        buf.backspace();
+        buf.delete_forward();
+        assert_eq!(buf.text(), original, "no keystrokes may leak into editor while finder is focused");
+        assert_eq!(buf.find_status(), "1 of 1");
+        buf.close_find();
+        assert!(!buf.find_focused);
+    }
+
+    #[test]
+    fn finder_cycles_matches_and_respects_case() {
+        let mut buf = BufferState::from_text(None, "Hello hello HELLO");
+        buf.open_find();
+        buf.find_insert_char("hello");
+        assert_eq!(buf.find_matches.len(), 3);
+        assert_eq!(buf.find_status(), "1 of 3");
+        buf.find_next();
+        assert_eq!(buf.find_status(), "2 of 3");
+        buf.find_prev();
+        assert_eq!(buf.find_status(), "1 of 3");
+        buf.toggle_find_case();
+        assert_eq!(buf.find_matches.len(), 1);
+        assert_eq!(buf.find_status(), "1 of 1");
+    }
+}
