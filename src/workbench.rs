@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::{
-    BoxShadow, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Render, Rgba, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    point, prelude::FluentBuilder, px, rgba,
+    BoxShadow, ClipboardItem, Context, Div, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathPromptOptions, Render, Rgba, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::config::{AppConfig, launch_terminal};
@@ -45,6 +45,20 @@ enum SidebarTab {
 enum BottomTab {
     Output,
     Terminal,
+}
+
+#[derive(Clone, Debug)]
+struct ExplorerContextMenu {
+    target: Option<PathBuf>,
+    is_dir: bool,
+    pos_x: f32,
+    pos_y: f32,
+}
+
+#[derive(Clone, Debug)]
+struct FileClipboard {
+    path: PathBuf,
+    is_cut: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +108,13 @@ pub struct Workbench {
     ext_scroll: usize,
     tree_scroll: usize,
     new_item_is_dir: Option<bool>,
+    new_item_parent: Option<PathBuf>,
     new_item_name: String,
+    rename_target: Option<PathBuf>,
+    rename_name: String,
+    selected_tree_path: Option<PathBuf>,
+    context_menu: Option<ExplorerContextMenu>,
+    file_clipboard: Option<FileClipboard>,
 }
 
 impl Workbench {
@@ -139,7 +159,13 @@ impl Workbench {
             ext_scroll: 0,
             tree_scroll: 0,
             new_item_is_dir: None,
+            new_item_parent: None,
             new_item_name: String::new(),
+            rename_target: None,
+            rename_name: String::new(),
+            selected_tree_path: None,
+            context_menu: None,
+            file_clipboard: None,
         };
 
         if let Some(target) = initial {
@@ -422,6 +448,205 @@ impl Workbench {
             .map(Path::to_path_buf)
             .or_else(|| self.workspace.clone())
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
+    }
+
+    fn start_new_item(&mut self, parent: PathBuf, is_dir: bool) {
+        self.expanded_dirs.insert(parent.clone());
+        self.new_item_parent = Some(parent);
+        self.new_item_is_dir = Some(is_dir);
+        self.new_item_name.clear();
+        self.rename_target = None;
+        self.rename_name.clear();
+        self.context_menu = None;
+        self.rebuild_tree();
+    }
+
+    fn start_rename(&mut self, path: PathBuf) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.rename_target = Some(path);
+        self.rename_name = name;
+        self.new_item_is_dir = None;
+        self.new_item_parent = None;
+        self.new_item_name.clear();
+        self.context_menu = None;
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(old_path) = self.rename_target.take() else { return };
+        let new_name = std::mem::take(&mut self.rename_name).trim().to_owned();
+        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') || new_name == "." || new_name == ".." {
+            self.status_toast = Some("Invalid name".into());
+            return;
+        }
+        let Some(parent) = old_path.parent() else { return };
+        let new_path = parent.join(&new_name);
+        if new_path == old_path {
+            return;
+        }
+        if new_path.exists() {
+            self.status_toast = Some(format!("Already exists: {new_name}"));
+            return;
+        }
+        match std::fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                // Keep expanded_dirs consistent for renamed directories.
+                let updated_dirs: HashSet<PathBuf> = self
+                    .expanded_dirs
+                    .iter()
+                    .map(|p| {
+                        if let Ok(rel) = p.strip_prefix(&old_path) {
+                            new_path.join(rel)
+                        } else {
+                            p.clone()
+                        }
+                    })
+                    .collect();
+                self.expanded_dirs = updated_dirs;
+                if let Some(buf) = &mut self.editor
+                    && let Some(cur) = buf.path.clone()
+                    && let Ok(rel) = cur.strip_prefix(&old_path)
+                {
+                    buf.path = Some(if rel.as_os_str().is_empty() { new_path.clone() } else { new_path.join(rel) });
+                }
+                self.selected_tree_path = Some(new_path);
+                self.status_toast = Some(format!("Renamed to {new_name}"));
+                self.rebuild_tree();
+                if let Some(root) = self.workspace.clone() {
+                    self.refresh_git_async(root, cx);
+                }
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Rename failed: {err}"));
+            }
+        }
+    }
+
+    fn delete_path(&mut self, path: &Path, permanent: bool, cx: &mut Context<Self>) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let trashed = if !permanent {
+            Command::new("gio")
+                .args(["trash", "--"])
+                .arg(path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        } else {
+            false
+        };
+        let result = if trashed {
+            Ok("Moved to Trash")
+        } else {
+            let rm = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+            match rm {
+                Ok(()) => Ok("Deleted"),
+                Err(e) => Err(format!("Delete failed: {e}")),
+            }
+        };
+        match result {
+            Ok(msg) => {
+                if self.editor.as_ref().and_then(|e| e.path.as_ref()).is_some_and(|p| p.starts_with(path)) {
+                    self.editor = None;
+                }
+                self.expanded_dirs.retain(|p| !p.starts_with(path));
+                if self.selected_tree_path.as_ref().is_some_and(|p| p.starts_with(path)) {
+                    self.selected_tree_path = None;
+                }
+                if self.file_clipboard.as_ref().is_some_and(|c| c.path.starts_with(path)) {
+                    self.file_clipboard = None;
+                }
+                self.status_toast = Some(format!("{msg}: {name}"));
+                self.rebuild_tree();
+                if let Some(root) = self.workspace.clone() {
+                    self.refresh_git_async(root, cx);
+                }
+            }
+            Err(err) => self.status_toast = Some(err),
+        }
+    }
+
+    fn paste_into(&mut self, dest_dir: &Path, cx: &mut Context<Self>) {
+        let Some(clip) = self.file_clipboard.clone() else { return };
+        if !clip.path.exists() {
+            self.status_toast = Some("Clipboard item no longer exists".into());
+            self.file_clipboard = None;
+            return;
+        }
+        let is_dir = clip.path.is_dir();
+        if is_dir && dest_dir.starts_with(&clip.path) {
+            self.status_toast = Some("Cannot paste folder into itself".into());
+            return;
+        }
+        let orig_name = clip.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let target = if clip.is_cut {
+            let candidate = dest_dir.join(&orig_name);
+            if candidate == clip.path {
+                self.file_clipboard = None;
+                return;
+            }
+            if candidate.exists() {
+                self.status_toast = Some(format!("Already exists: {orig_name}"));
+                return;
+            }
+            candidate
+        } else {
+            increment_file_name(dest_dir, &orig_name, is_dir)
+        };
+        let res = if clip.is_cut {
+            std::fs::rename(&clip.path, &target).or_else(|_| {
+                let r = if is_dir { copy_dir_all(&clip.path, &target) } else { std::fs::copy(&clip.path, &target).map(|_| ()) };
+                if r.is_ok() {
+                    let _ = if is_dir { std::fs::remove_dir_all(&clip.path) } else { std::fs::remove_file(&clip.path) };
+                }
+                r
+            })
+        } else if is_dir {
+            copy_dir_all(&clip.path, &target)
+        } else {
+            std::fs::copy(&clip.path, &target).map(|_| ())
+        };
+        match res {
+            Ok(()) => {
+                if clip.is_cut {
+                    if let Some(buf) = &mut self.editor
+                        && let Some(cur) = buf.path.clone()
+                        && let Ok(rel) = cur.strip_prefix(&clip.path)
+                    {
+                        buf.path = Some(if rel.as_os_str().is_empty() { target.clone() } else { target.join(rel) });
+                    }
+                    self.file_clipboard = None;
+                }
+                self.expanded_dirs.insert(dest_dir.to_path_buf());
+                self.selected_tree_path = Some(target.clone());
+                self.status_toast = Some(format!(
+                    "{} {}",
+                    if clip.is_cut { "Moved" } else { "Copied" },
+                    target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                ));
+                self.rebuild_tree();
+                if let Some(root) = self.workspace.clone() {
+                    self.refresh_git_async(root, cx);
+                }
+            }
+            Err(err) => self.status_toast = Some(format!("Paste failed: {err}")),
+        }
+    }
+
+    fn open_in_integrated_terminal(&mut self, path: &Path, is_dir: bool) {
+        let dir = if is_dir {
+            path.to_path_buf()
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.current_cwd())
+        };
+        let abs = std::fs::canonicalize(&dir).unwrap_or(dir);
+        self.terminal_cwd = Some(abs.clone());
+        self.bottom_open = true;
+        self.bottom_tab = BottomTab::Terminal;
+        self.terminal_focused = true;
+        if let Some(buf) = &mut self.editor {
+            buf.find_focused = false;
+        }
+        self.terminal_lines.lock().unwrap().push(format!("cd {}", abs.display()));
     }
 
     fn toggle_terminal_panel(&mut self) {
@@ -721,11 +946,19 @@ impl Workbench {
             return;
         }
 
+        // 2a. Dismiss Explorer context menu on Escape.
+        if self.context_menu.is_some() && key == "escape" {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
+
         // 2b. Sidebar inline New File / New Folder input.
         if let Some(is_dir) = self.new_item_is_dir {
             match key {
                 "escape" => {
                     self.new_item_is_dir = None;
+                    self.new_item_parent = None;
                     self.new_item_name.clear();
                 }
                 "backspace" => {
@@ -733,15 +966,17 @@ impl Workbench {
                 }
                 "enter" => {
                     let name = self.new_item_name.trim().to_owned();
+                    let parent = self.new_item_parent.take().or_else(|| self.workspace.clone());
                     self.new_item_is_dir = None;
                     self.new_item_name.clear();
                     if !name.is_empty()
-                        && let Some(root) = self.workspace.clone()
+                        && let Some(base) = parent
                     {
-                        let target = root.join(name);
+                        let target = base.join(name);
                         if is_dir {
                             let _ = std::fs::create_dir_all(&target);
-                            self.expanded_dirs.insert(target);
+                            self.expanded_dirs.insert(base);
+                            self.expanded_dirs.insert(target.clone());
                         } else {
                             if let Some(p) = target.parent() {
                                 let _ = std::fs::create_dir_all(p);
@@ -749,13 +984,40 @@ impl Workbench {
                             if !target.exists() {
                                 let _ = std::fs::write(&target, "");
                             }
-                            self.open_file(target, cx);
+                            self.expanded_dirs.insert(base);
+                            self.open_file(target.clone(), cx);
                         }
+                        self.selected_tree_path = Some(target);
                         self.rebuild_tree();
+                        if let Some(root) = self.workspace.clone() {
+                            self.refresh_git_async(root, cx);
+                        }
                     }
                 }
                 _ if !ctrl && let Some(ch) = &ks.key_char => {
                     self.new_item_name.push_str(ch);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2b-ii. Sidebar inline Rename input.
+        if self.rename_target.is_some() {
+            match key {
+                "escape" => {
+                    self.rename_target = None;
+                    self.rename_name.clear();
+                }
+                "backspace" => {
+                    self.rename_name.pop();
+                }
+                "enter" => {
+                    self.commit_rename(cx);
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    self.rename_name.push_str(ch);
                 }
                 _ => {}
             }
@@ -820,6 +1082,14 @@ impl Workbench {
                 }
                 _ => {}
             }
+            cx.notify();
+            return;
+        }
+
+        if key == "f2"
+            && let Some(target) = self.selected_tree_path.clone()
+        {
+            self.start_rename(target);
             cx.notify();
             return;
         }
@@ -2076,13 +2346,25 @@ impl Workbench {
                             .items_center()
                             .gap(px(self.s(2.0)))
                             .child(icon_btn("exp-new-file", "new-file.svg").on_click(cx.listener(|wb, _, _, cx| {
-                                wb.new_item_is_dir = Some(false);
-                                wb.new_item_name.clear();
+                                let parent = wb
+                                    .selected_tree_path
+                                    .as_ref()
+                                    .map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) })
+                                    .or_else(|| wb.workspace.clone());
+                                if let Some(dir) = parent {
+                                    wb.start_new_item(dir, false);
+                                }
                                 cx.notify();
                             })))
                             .child(icon_btn("exp-new-dir", "new-folder.svg").on_click(cx.listener(|wb, _, _, cx| {
-                                wb.new_item_is_dir = Some(true);
-                                wb.new_item_name.clear();
+                                let parent = wb
+                                    .selected_tree_path
+                                    .as_ref()
+                                    .map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) })
+                                    .or_else(|| wb.workspace.clone());
+                                if let Some(dir) = parent {
+                                    wb.start_new_item(dir, true);
+                                }
                                 cx.notify();
                             })))
                             .child(icon_btn("exp-refresh", "refresh.svg").on_click(cx.listener(|wb, _, _, cx| {
@@ -2110,6 +2392,12 @@ impl Workbench {
                     ),
             )
             .when_some(self.new_item_is_dir, |el, is_dir| {
+                let parent_label = self
+                    .new_item_parent
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 el.child(
                     div()
                         .mx(px(self.s(12.0)))
@@ -2121,7 +2409,12 @@ impl Workbench {
                         .text_size(px(self.s(12.0)))
                         .text_color(t.fg)
                         .child(if self.new_item_name.is_empty() {
-                            if is_dir { "folder name…".to_owned() } else { "file name…".to_owned() }
+                            match (is_dir, parent_label.is_empty()) {
+                                (true, true) => "folder name…".to_owned(),
+                                (true, false) => format!("new folder in {parent_label}…"),
+                                (false, true) => "file name…".to_owned(),
+                                (false, false) => format!("new file in {parent_label}…"),
+                            }
                         } else {
                             format!("{}|", self.new_item_name)
                         }),
@@ -2134,8 +2427,22 @@ impl Workbench {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|wb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            wb.context_menu = Some(ExplorerContextMenu {
+                                target: None,
+                                is_dir: true,
+                                pos_x: f32::from(ev.position.x),
+                                pos_y: f32::from(ev.position.y),
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
                         cx.stop_propagation();
+                        wb.context_menu = None;
                         let dy = match ev.delta {
                             gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
                             gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 22.0).round() as isize,
@@ -2149,6 +2456,10 @@ impl Workbench {
                     }))
                     .children(self.tree.iter().enumerate().skip(self.tree_scroll).take(48).map(|(idx, entry)| {
                         let is_active = active_path.as_ref() == Some(&entry.path);
+                        let is_selected = self.selected_tree_path.as_ref() == Some(&entry.path);
+                        let is_ctx_target = self.context_menu.as_ref().and_then(|m| m.target.as_ref()) == Some(&entry.path);
+                        let is_cut = self.file_clipboard.as_ref().is_some_and(|c| c.is_cut && c.path == entry.path);
+                        let is_renaming = self.rename_target.as_ref() == Some(&entry.path);
                         let gs = git_map.get(&entry.path).copied();
                         let (dot_color, letter) = match gs {
                             Some(GitState::Modified) => (Some(t.git_modified), Some("M")),
@@ -2159,6 +2470,7 @@ impl Workbench {
                         };
                         let name_color = dot_color.unwrap_or(if entry.is_dir { t.fg } else { t.fg_muted });
                         let path = entry.path.clone();
+                        let path_rc = entry.path.clone();
                         let is_dir = entry.is_dir;
                         let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
                         let icon_path = material_icon_path(&entry.name, is_dir, is_expanded);
@@ -2174,9 +2486,26 @@ impl Workbench {
                             .items_center()
                             .justify_between()
                             .gap(px(self.s(6.0)))
-                            .bg(if is_active { t.list_active } else { rgba(0x00000000) })
+                            .when(is_cut, |el| el.opacity(0.45))
+                            .bg(if is_active || is_ctx_target || is_selected { t.list_active } else { rgba(0x00000000) })
                             .hover(|d| d.bg(t.list_hover))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    wb.selected_tree_path = Some(path_rc.clone());
+                                    wb.context_menu = Some(ExplorerContextMenu {
+                                        target: Some(path_rc.clone()),
+                                        is_dir,
+                                        pos_x: f32::from(ev.position.x),
+                                        pos_y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
                             .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.context_menu = None;
+                                wb.selected_tree_path = Some(path.clone());
                                 if is_dir {
                                     if !wb.expanded_dirs.remove(&path) {
                                         wb.expanded_dirs.insert(path.clone());
@@ -2199,7 +2528,19 @@ impl Workbench {
                                         Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
                                         None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(fallback_icon)),
                                     })
-                                    .child(
+                                    .child(if is_renaming {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(self.s(4.0)))
+                                            .rounded(px(self.s(3.0)))
+                                            .bg(t.input_bg)
+                                            .text_size(px(self.s(12.0)))
+                                            .text_color(t.fg)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(format!("{}|", self.rename_name))
+                                    } else {
                                         div()
                                             .flex_1()
                                             .min_w_0()
@@ -2208,8 +2549,8 @@ impl Workbench {
                                             .text_ellipsis()
                                             .text_size(px(self.s(12.5)))
                                             .text_color(name_color)
-                                            .child(entry.name.clone()),
-                                    ),
+                                            .child(entry.name.clone())
+                                    }),
                             )
                             .when_some(dot_color, |el, c| {
                                 el.child(if is_dir {
@@ -2559,6 +2900,263 @@ impl Workbench {
                 .child(card),
         )
     }
+
+    fn render_context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.context_menu.clone()?;
+        let t = &self.theme;
+        let has_clip = self.file_clipboard.is_some();
+        let workspace = self.workspace.clone();
+
+        #[derive(Clone)]
+        enum CtxAction {
+            NewFile(PathBuf),
+            NewFolder(PathBuf),
+            OpenFile(PathBuf),
+            OpenInTerminal(PathBuf, bool),
+            Reveal(PathBuf),
+            Cut(PathBuf),
+            Copy(PathBuf),
+            Paste(PathBuf),
+            CopyPath(PathBuf),
+            CopyRelativePath(PathBuf),
+            Rename(PathBuf),
+            Delete(PathBuf, bool),
+            Refresh,
+            Sep,
+        }
+
+        let mut items: Vec<(&'static str, &'static str, bool, CtxAction)> = Vec::new();
+        match (menu.target.clone(), menu.is_dir) {
+            (Some(path), true) => {
+                let target_dir = path.clone();
+                items.push(("New File…", "", true, CtxAction::NewFile(target_dir.clone())));
+                items.push(("New Folder…", "", true, CtxAction::NewFolder(target_dir.clone())));
+                items.push(("Open in Integrated Terminal", "", true, CtxAction::OpenInTerminal(path.clone(), true)));
+                items.push(("Reveal in File Manager", "", true, CtxAction::Reveal(path.clone())));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Cut", "", true, CtxAction::Cut(path.clone())));
+                items.push(("Copy", "", true, CtxAction::Copy(path.clone())));
+                items.push(("Paste", "", has_clip, CtxAction::Paste(target_dir)));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Copy Path", "", true, CtxAction::CopyPath(path.clone())));
+                items.push(("Copy Relative Path", "", true, CtxAction::CopyRelativePath(path.clone())));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Rename…", "F2", true, CtxAction::Rename(path.clone())));
+                items.push(("Delete", "", true, CtxAction::Delete(path, false)));
+            }
+            (Some(path), false) => {
+                let parent_dir = path.parent().map(Path::to_path_buf).or_else(|| workspace.clone()).unwrap_or_else(|| path.clone());
+                items.push(("Open", "", true, CtxAction::OpenFile(path.clone())));
+                items.push(("Open in Integrated Terminal", "", true, CtxAction::OpenInTerminal(path.clone(), false)));
+                items.push(("Reveal in File Manager", "", true, CtxAction::Reveal(path.clone())));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Cut", "", true, CtxAction::Cut(path.clone())));
+                items.push(("Copy", "", true, CtxAction::Copy(path.clone())));
+                items.push(("Paste", "", has_clip, CtxAction::Paste(parent_dir)));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Copy Path", "", true, CtxAction::CopyPath(path.clone())));
+                items.push(("Copy Relative Path", "", true, CtxAction::CopyRelativePath(path.clone())));
+                items.push(("", "", false, CtxAction::Sep));
+                items.push(("Rename…", "F2", true, CtxAction::Rename(path.clone())));
+                items.push(("Delete", "", true, CtxAction::Delete(path, false)));
+            }
+            (None, _) => {
+                if let Some(root) = workspace {
+                    items.push(("New File…", "", true, CtxAction::NewFile(root.clone())));
+                    items.push(("New Folder…", "", true, CtxAction::NewFolder(root.clone())));
+                    items.push(("Open in Integrated Terminal", "", true, CtxAction::OpenInTerminal(root.clone(), true)));
+                    items.push(("Reveal in File Manager", "", true, CtxAction::Reveal(root.clone())));
+                    items.push(("", "", false, CtxAction::Sep));
+                    items.push(("Paste", "", has_clip, CtxAction::Paste(root)));
+                    items.push(("", "", false, CtxAction::Sep));
+                }
+                items.push(("Refresh Explorer", "", true, CtxAction::Refresh));
+            }
+        }
+
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let menu_w = self.s(226.0);
+        let est_h = items
+            .iter()
+            .map(|(_, _, _, a)| if matches!(a, CtxAction::Sep) { self.s(9.0) } else { self.s(26.0) })
+            .sum::<f32>()
+            + self.s(12.0);
+        let left = menu.pos_x.min((vp_w - menu_w - 8.0).max(8.0)).max(8.0);
+        let top = menu.pos_y.min((vp_h - est_h - 8.0).max(8.0)).max(8.0);
+
+        let card = div()
+            .id("explorer-ctx-card")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .p(px(self.s(5.0)))
+            .rounded(px(self.s(8.0)))
+            .bg(t.elevated_bg)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x00000088).into(),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .children(items.into_iter().enumerate().map(|(i, (label, shortcut, enabled, action))| {
+                if matches!(action, CtxAction::Sep) {
+                    return div()
+                        .id(("ctx-sep", i))
+                        .my(px(self.s(4.0)))
+                        .mx(px(self.s(8.0)))
+                        .h(px(1.0))
+                        .bg(t.list_hover)
+                        .into_any_element();
+                }
+                let is_delete = matches!(action, CtxAction::Delete(..));
+                div()
+                    .id(("ctx-item", i))
+                    .h(px(self.s(26.0)))
+                    .px(px(self.s(10.0)))
+                    .rounded(px(self.s(5.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(enabled, |el| el.cursor_pointer().hover(|d| d.bg(t.list_hover)))
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .child(
+                        div()
+                            .text_size(px(self.s(12.0)))
+                            .text_color(if !enabled {
+                                t.fg_muted
+                            } else if is_delete {
+                                t.diag_error
+                            } else {
+                                t.fg
+                            })
+                            .child(label),
+                    )
+                    .when(!shortcut.is_empty(), |el| {
+                        el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(shortcut))
+                    })
+                    .when(enabled, |el| {
+                        el.on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.context_menu = None;
+                            match action.clone() {
+                                CtxAction::NewFile(dir) => wb.start_new_item(dir, false),
+                                CtxAction::NewFolder(dir) => wb.start_new_item(dir, true),
+                                CtxAction::OpenFile(p) => wb.open_file(p, cx),
+                                CtxAction::OpenInTerminal(p, is_dir) => wb.open_in_integrated_terminal(&p, is_dir),
+                                CtxAction::Reveal(p) => cx.reveal_path(&p),
+                                CtxAction::Cut(p) => {
+                                    wb.file_clipboard = Some(FileClipboard { path: p, is_cut: true });
+                                    wb.status_toast = Some("Cut to clipboard".into());
+                                }
+                                CtxAction::Copy(p) => {
+                                    wb.file_clipboard = Some(FileClipboard { path: p, is_cut: false });
+                                    wb.status_toast = Some("Copied to clipboard".into());
+                                }
+                                CtxAction::Paste(dir) => wb.paste_into(&dir, cx),
+                                CtxAction::CopyPath(p) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
+                                    wb.status_toast = Some("Copied path".into());
+                                }
+                                CtxAction::CopyRelativePath(p) => {
+                                    let rel = wb
+                                        .workspace
+                                        .as_ref()
+                                        .and_then(|root| p.strip_prefix(root).ok())
+                                        .unwrap_or(&p);
+                                    cx.write_to_clipboard(ClipboardItem::new_string(rel.display().to_string()));
+                                    wb.status_toast = Some("Copied relative path".into());
+                                }
+                                CtxAction::Rename(p) => wb.start_rename(p),
+                                CtxAction::Delete(p, perm) => wb.delete_path(&p, perm, cx),
+                                CtxAction::Refresh => {
+                                    wb.rebuild_tree();
+                                    if let Some(root) = wb.workspace.clone() {
+                                        wb.refresh_git_async(root, cx);
+                                    }
+                                }
+                                CtxAction::Sep => {}
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .into_any_element()
+            }));
+
+        Some(
+            div()
+                .id("explorer-ctx-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|wb, _, _, cx| {
+                        wb.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|wb, _, _, cx| {
+                        wb.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+fn increment_file_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else if let Some((s, e)) = name.rsplit_once('.') {
+        if s.is_empty() { (name, "") } else { (s, e) }
+    } else {
+        (name, "")
+    };
+    let dot_ext = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+    for n in 1..1000 {
+        let next_name = if n == 1 {
+            format!("{stem} copy{dot_ext}")
+        } else {
+            format!("{stem} copy {n}{dot_ext}")
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem} copy{dot_ext}"))
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path)?;
+        } else {
+            std::fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn material_icons_dir() -> Option<&'static PathBuf> {
@@ -2770,5 +3368,6 @@ impl Render for Workbench {
             .child(root_row)
             .children(self.render_window_title())
             .children(self.render_overlay(window, cx))
+            .children(self.render_context_menu(window, cx))
     }
 }
