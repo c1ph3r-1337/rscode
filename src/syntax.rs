@@ -2,12 +2,15 @@
 pub enum TokenKind {
     Plain,
     Keyword,
+    FnKeyword,
     Func,
     String,
+    FormatPlaceholder,
     Comment,
     Type,
     Number,
     Macro,
+    Brace,
     Punct,
 }
 
@@ -48,10 +51,27 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
             let quote = b;
             let start = i;
             i += 1;
+            let mut seg_start = start;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
+                }
+                // Highlight Rust format placeholders (`{}`, `{guess}`, `{:?}`) in cyan inside double-quoted strings!
+                if quote == b'"' && bytes[i] == b'{' {
+                    if let Some(rel_end) = line[i..].find('}') {
+                        let end = i + rel_end + 1;
+                        let inner = &line[i + 1..end - 1];
+                        if inner.is_empty() || inner.chars().all(|c| c.is_alphanumeric() || "_:?.<>".contains(c)) {
+                            if i > seg_start {
+                                out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
+                            }
+                            out.push(Span { text: line[i..end].to_owned(), kind: TokenKind::FormatPlaceholder });
+                            i = end;
+                            seg_start = i;
+                            continue;
+                        }
+                    }
                 }
                 let c = bytes[i];
                 i += 1;
@@ -59,7 +79,9 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                     break;
                 }
             }
-            out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::String });
+            if i > seg_start {
+                out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
+            }
             continue;
         }
         if b.is_ascii_digit() {
@@ -81,7 +103,9 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                 out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::Macro });
                 continue;
             }
-            let kind = if RUST_KEYWORDS.contains(&word) {
+            let kind = if word == "fn" {
+                TokenKind::FnKeyword
+            } else if RUST_KEYWORDS.contains(&word) {
                 TokenKind::Keyword
             } else if i < bytes.len() && bytes[i] == b'(' {
                 TokenKind::Func
@@ -96,7 +120,13 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
         let start = i;
         let ch = line[i..].chars().next().unwrap();
         i += ch.len_utf8();
-        let kind = if "(){}[];:,.=<>+-*&|!?".contains(ch) { TokenKind::Punct } else { TokenKind::Plain };
+        let kind = if ch == '{' || ch == '}' {
+            TokenKind::Brace
+        } else if "()[];:,.=<>+-*&|!?".contains(ch) {
+            TokenKind::Punct
+        } else {
+            TokenKind::Plain
+        };
         out.push(Span { text: line[start..i].to_owned(), kind });
     }
     out

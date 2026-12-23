@@ -885,14 +885,21 @@ impl Workbench {
         match kind {
             TokenKind::Plain => t.fg,
             TokenKind::Keyword => t.syn_keyword,
+            TokenKind::FnKeyword => t.syn_number, // Material Theme Ocean `keyword.other` (#F78C6C coral-orange)
             TokenKind::Func => t.syn_func,
             TokenKind::String => t.syn_string,
+            TokenKind::FormatPlaceholder => t.syn_punct, // `{}` placeholder inside strings (#89DDFF cyan)
             TokenKind::Comment => t.syn_comment,
             TokenKind::Type => t.syn_type,
             TokenKind::Number => t.syn_number,
-            TokenKind::Macro => t.syn_macro,
+            TokenKind::Macro => t.syn_macro, // `println!` / `print!` (#82AAFF blue)
+            TokenKind::Brace => t.syn_type,  // `{` / `}` rainbow bracket (#FFCB6B gold)
             TokenKind::Punct => t.syn_punct,
         }
+    }
+
+    fn token_is_italic(kind: TokenKind) -> bool {
+        matches!(kind, TokenKind::FnKeyword | TokenKind::Comment | TokenKind::Keyword)
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -916,9 +923,6 @@ impl Workbench {
             }
             None => (String::new(), String::new(), "", t.fg_muted, false),
         };
-        let status_text = self.lsp_status.label();
-        let show_ra = self.editor.as_ref().is_some_and(|e| e.is_rust());
-
         div()
             .id("window-header")
             .relative()
@@ -932,29 +936,7 @@ impl Workbench {
                 wb.header_hovered = *hovered;
                 cx.notify();
             }))
-            // Left: subtle rust-analyzer live indicator (always visible for Rust files).
-            .child(
-                div()
-                    .pl(px(self.s(14.0)))
-                    .flex()
-                    .items_center()
-                    .gap(px(self.s(6.0)))
-                    .text_size(px(self.s(11.0)))
-                    .text_color(match &self.lsp_status {
-                        LspStatus::Ready => t.accent,
-                        LspStatus::Error(_) => t.diag_error,
-                        _ => t.fg_muted,
-                    })
-                    .when(show_ra, |el| {
-                        el.child(div().size(px(self.s(6.0))).rounded_full().bg(match &self.lsp_status {
-                            LspStatus::Ready => t.accent,
-                            LspStatus::Error(_) => t.diag_error,
-                            _ => t.git_modified,
-                        }))
-                        .child(status_text)
-                    }),
-            )
-            // Exact static horizontal center of the window — unaffected by sidebar or right actions!
+            // Exact static horizontal center of the window — clean top-left with no "rust-analyzer" label!
             .when(!title.is_empty(), |hdr| {
                 let hdr_icon = self.editor.as_ref().and_then(|b| b.path.as_ref()).and_then(|p| {
                     let name = p.file_name()?.to_string_lossy();
@@ -1272,7 +1254,14 @@ impl Workbench {
             }
 
             for tok in tokens {
-                code_row = code_row.child(div().whitespace_nowrap().text_color(self.token_color(tok.kind)).child(tok.text));
+                let kind = tok.kind;
+                code_row = code_row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(self.token_color(kind))
+                        .when(Self::token_is_italic(kind), |el| el.italic())
+                        .child(tok.text),
+                );
             }
             if line.is_empty() {
                 code_row = code_row.child(" ");
@@ -1410,7 +1399,12 @@ impl Workbench {
                                 .flex()
                                 .text_size(px(font_sz))
                                 .children(tokenize_line(&scope.header_text).into_iter().map(|tok| {
-                                    div().whitespace_nowrap().text_color(self.token_color(tok.kind)).child(tok.text)
+                                    let kind = tok.kind;
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_color(self.token_color(kind))
+                                        .when(Self::token_is_italic(kind), |el| el.italic())
+                                        .child(tok.text)
                                 })),
                         ),
                 );
@@ -1907,11 +1901,14 @@ impl Workbench {
             )
     }
 
-    fn render_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+    fn render_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
         if self.overlay == OverlayMode::None {
             return None;
         }
         let t = &self.theme;
+        let vp = window.viewport_size();
+        let card_w = (f32::from(vp.width) * 0.44).clamp(400.0, 740.0);
+        let max_rows = ((f32::from(vp.height) * 0.50) / self.s(34.0)).floor().clamp(5.0, 14.0) as usize;
         let title = match self.overlay {
             OverlayMode::CommandPalette => "COMMAND PALETTE",
             OverlayMode::QuickOpen => "GO TO FILE",
@@ -1921,7 +1918,7 @@ impl Workbench {
 
         let mut card = div()
             .id("command-palette-card")
-            .w(px(self.s(560.0)))
+            .w(px(card_w))
             .p(px(self.s(14.0)))
             .rounded(px(self.s(12.0)))
             .bg(t.elevated_bg)
@@ -1952,7 +1949,7 @@ impl Workbench {
         match self.overlay {
             OverlayMode::CommandPalette => {
                 let cmds = self.filtered_commands();
-                card = card.children(cmds.into_iter().enumerate().map(|(i, (label, action))| {
+                card = card.children(cmds.into_iter().take(max_rows).enumerate().map(|(i, (label, action))| {
                     let selected = i == self.overlay_index;
                     div()
                         .id(("cmd-row", i))
@@ -1974,7 +1971,7 @@ impl Workbench {
             }
             OverlayMode::QuickOpen => {
                 let files = self.filtered_files();
-                card = card.children(files.into_iter().enumerate().map(|(i, e)| {
+                card = card.children(files.into_iter().take(max_rows).enumerate().map(|(i, e)| {
                     let selected = i == self.overlay_index;
                     let p = e.path.clone();
                     div()
@@ -2009,7 +2006,7 @@ impl Workbench {
                             .child(div().text_size(px(self.s(12.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("rust-analyzer LSP"))
                             .child(div().text_size(px(self.s(11.5))).text_color(if find_rust_analyzer().is_some() { t.accent } else { t.diag_error }).child(if find_rust_analyzer().is_some() { self.lsp_status.label() } else { "Not found in PATH".into() })),
                     )
-                    .children(exts.into_iter().take(12).enumerate().map(|(i, ext)| {
+                    .children(exts.into_iter().take(max_rows).enumerate().map(|(i, ext)| {
                         let preset = ext.preset.clone();
                         div()
                             .id(("ext-row", i))
@@ -2245,6 +2242,6 @@ impl Render for Workbench {
             .flex_col()
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(root_row)
-            .children(self.render_overlay(cx))
+            .children(self.render_overlay(window, cx))
     }
 }

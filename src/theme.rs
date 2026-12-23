@@ -93,7 +93,7 @@ impl ThemePalette {
                 syn_comment: rgba(0x546e7aff),
                 syn_type: rgba(0xffcb6bff),
                 syn_number: rgba(0xf78c6cff),
-                syn_macro: rgba(0x89ddffff),
+                syn_macro: rgba(0x82aaffff),
                 syn_punct: rgba(0x89ddffff),
             },
             "Tokyo Night" => Self {
@@ -325,7 +325,7 @@ impl ThemePalette {
                 syn_comment: rgba(0x566456ff),
                 syn_type: rgba(0xffcb6bff),
                 syn_number: rgba(0xf78c6cff),
-                syn_macro: rgba(0x89ddffff),
+                syn_macro: rgba(0x82aaffff),
                 syn_punct: rgba(0x89ddffff),
             },
         };
