@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use gpui::{
     BoxShadow, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, PathPromptOptions, Render, Rgba, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder,
-    px, rgba,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Render, Rgba, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    point, prelude::FluentBuilder, px, rgba,
 };
 
 use crate::config::{AppConfig, launch_terminal};
@@ -79,6 +79,7 @@ pub struct Workbench {
     terminal_lines: Arc<Mutex<Vec<String>>>,
     output_lines: Arc<Mutex<Vec<String>>>,
     run_running: Arc<Mutex<bool>>,
+    resizing_sidebar: bool,
 }
 
 impl Workbench {
@@ -114,6 +115,7 @@ impl Workbench {
             terminal_lines: Arc::new(Mutex::new(vec!["Ready. Type a command and press Enter.".into()])),
             output_lines: Arc::new(Mutex::new(vec!["Click ▶ Run (or press F5) to build & run Rust code here.".into()])),
             run_running: Arc::new(Mutex::new(false)),
+            resizing_sidebar: false,
         };
 
         if let Some(target) = initial {
@@ -2220,12 +2222,27 @@ impl Render for Workbench {
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().flex().child(main_area))
             .when(self.bottom_open, |el| el.child(self.render_bottom_panel(cx)));
+        let resize_handle = div()
+            .id("sidebar-resize-handle")
+            .w(px(6.0))
+            .h_full()
+            .flex_none()
+            .cursor_col_resize()
+            .bg(if self.resizing_sidebar { t.accent_dim } else { rgba(0x00000000) })
+            .hover(|d| d.bg(t.accent_dim))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|wb, _: &MouseDownEvent, _, cx| {
+                    wb.resizing_sidebar = true;
+                    cx.notify();
+                }),
+            );
         let root_row = if show_sidebar {
             let side = self.render_sidebar(cx);
             if self.config.sidebar_right {
-                div().flex_1().min_h_0().flex().child(main_column).child(side)
+                div().flex_1().min_h_0().flex().child(main_column).child(resize_handle).child(side)
             } else {
-                div().flex_1().min_h_0().flex().child(side).child(main_column)
+                div().flex_1().min_h_0().flex().child(side).child(resize_handle).child(main_column)
             }
         } else {
             div().flex_1().min_h_0().flex().child(main_column)
@@ -2240,6 +2257,27 @@ impl Render for Workbench {
             .text_color(t.fg)
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(|wb, ev: &MouseMoveEvent, window, cx| {
+                if !wb.resizing_sidebar {
+                    return;
+                }
+                let vp_w = f32::from(window.viewport_size().width);
+                let px_x = f32::from(ev.position.x);
+                let raw_w = if wb.config.sidebar_right { vp_w - px_x } else { px_x };
+                let scale = wb.config.zoom_scale();
+                wb.config.sidebar_width = (raw_w / scale).clamp(160.0, 560.0);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|wb, _: &MouseUpEvent, _, cx| {
+                    if wb.resizing_sidebar {
+                        wb.resizing_sidebar = false;
+                        wb.config.save();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(root_row)
             .children(self.render_overlay(window, cx))
