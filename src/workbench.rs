@@ -95,6 +95,7 @@ pub struct Workbench {
     lsp: Option<Arc<LspClient>>,
     lsp_status: LspStatus,
     hover_text: Option<String>,
+    hovered_diag_line: Option<usize>,
     completions: Vec<CompletionItem>,
     completion_index: usize,
     completion_scroll: usize,
@@ -167,6 +168,7 @@ impl Workbench {
             lsp: None,
             lsp_status: LspStatus::Idle,
             hover_text: None,
+            hovered_diag_line: None,
             completions: Vec::new(),
             completion_index: 0,
             completion_scroll: 0,
@@ -374,6 +376,7 @@ impl Workbench {
                 self.editor = Some(buf);
                 self.last_edit_at = None;
                 self.hover_text = None;
+                self.hovered_diag_line = None;
                 self.completions.clear();
                 self.completion_index = 0;
                 self.code_actions.clear();
@@ -2147,7 +2150,7 @@ impl Workbench {
             return tokenize_line(line)
                 .into_iter()
                 .map(|tok| {
-                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
                     (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br)
                 })
                 .collect();
@@ -2163,7 +2166,7 @@ impl Workbench {
             if s > cursor {
                 let gap: String = chars[cursor..s].iter().collect();
                 for tok in tokenize_line(&gap) {
-                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                    let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
                     out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
                 }
             }
@@ -2179,7 +2182,7 @@ impl Workbench {
         if cursor < chars.len() {
             let tail: String = chars[cursor..].iter().collect();
             for tok in tokenize_line(&tail) {
-                let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment);
+                let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
                 out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
             }
         }
@@ -2929,16 +2932,35 @@ impl Workbench {
                         .child(label.to_owned()),
                 );
             }
-            // Inline diagnostic message.
+            // Diagnostic indicator: compact dot only (full message appears on hover!).
             if let Some(ds) = line_diags
-                && let Some(first) = ds.first()
+                && !ds.is_empty()
             {
+                let dot_color = if has_error { t.diag_error } else { t.diag_warn };
                 code_row = code_row.child(
                     div()
-                        .ml(px(self.s(14.0)))
-                        .text_size(px(self.s(11.0)))
-                        .text_color(if has_error { t.diag_error } else { t.diag_warn })
-                        .child(format!("  {} {}", if has_error { "●" } else { "▲" }, first.message.lines().next().unwrap_or(""))),
+                        .id(("diag-dot", line_idx))
+                        .ml(px(self.s(10.0)))
+                        .px(px(self.s(5.0)))
+                        .py(px(self.s(4.0)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
+                            if *hovered {
+                                wb.hovered_diag_line = Some(line_idx);
+                            } else if wb.hovered_diag_line == Some(line_idx) {
+                                wb.hovered_diag_line = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(px(self.s(7.0)))
+                                .rounded_full()
+                                .bg(dot_color),
+                        ),
                 );
             }
 
@@ -3336,7 +3358,62 @@ impl Workbench {
                 )
         });
 
-        // Hover tooltip / completions / code actions popups.
+        // Hover tooltip / diagnostic hover popup / completions / code actions popups.
+        let diag_hover_card = self.hovered_diag_line.and_then(|dline| {
+            let ds = diag_by_line.get(&dline)?;
+            if ds.is_empty() {
+                return None;
+            }
+            let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= dline).count() as f32 * self.s(18.0);
+            let row_y = top_pad + codelens_above + (dline.saturating_sub(start)) as f32 * line_h + line_h + self.s(2.0);
+            let vp_h = f32::from(window.viewport_size().height);
+            let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
+            let max_y = (vp_h - self.s(36.0) - bottom_h - self.s(80.0)).max(self.s(24.0));
+            let top = row_y.min(max_y).max(self.s(8.0));
+            Some(
+                div()
+                    .absolute()
+                    .top(px(top))
+                    .left(px(gutter_w + self.s(12.0)))
+                    .max_w(px(self.s(560.0)))
+                    .px(px(self.s(10.0)))
+                    .py(px(self.s(7.0)))
+                    .rounded(px(self.s(7.0)))
+                    .bg(t.elevated_bg)
+                    .shadow(vec![BoxShadow {
+                        color: rgba(0x00000088).into(),
+                        offset: point(px(0.0), px(8.0)),
+                        blur_radius: px(22.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .flex()
+                    .flex_col()
+                    .gap(px(self.s(4.0)))
+                    .children(ds.iter().map(|d| {
+                        let is_err = d.severity == 1;
+                        let msg = d.message.lines().take(3).collect::<Vec<_>>().join(" ");
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(7.0)))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(self.s(6.0)))
+                                    .rounded_full()
+                                    .bg(if is_err { t.diag_error } else { t.diag_warn }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(self.s(11.5)))
+                                    .text_color(if is_err { t.diag_error } else { t.diag_warn })
+                                    .child(msg),
+                            )
+                    })),
+            )
+        });
+
         let hover_card = self.hover_text.as_ref().map(|text| {
             div()
                 .absolute()
@@ -3561,6 +3638,7 @@ impl Workbench {
             .child(overview_indicator)
             .children(sticky_overlay)
             .children(find_bar)
+            .children(diag_hover_card)
             .children(hover_card)
             .children(completion_card)
     }
