@@ -983,14 +983,12 @@ impl Workbench {
             self.status_toast = Some("Save file before running".into());
             return;
         };
-        if let Some(cargo_root) = find_cargo_root(&path) {
-            self.run_in_panel_cwd("cargo run".to_owned(), BottomTab::Output, Some(cargo_root));
-        } else {
-            let p = path.to_string_lossy();
-            let bin = format!("/tmp/rscode-run-{}", std::process::id());
-            let cmd = format!("rustc '{p}' -o '{bin}' && '{bin}'");
-            self.run_in_panel_cwd(cmd, BottomTab::Output, path.parent().map(Path::to_path_buf));
-        }
+        let has_main = buf.lines.iter().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with("//") && t.contains("fn main")
+        });
+        let (cmd, cwd) = run_command_for_rust_file(&path, has_main);
+        self.run_in_panel_cwd(cmd, BottomTab::Output, cwd);
     }
 
     fn notify_lsp_change(&self) {
@@ -4366,6 +4364,48 @@ impl Workbench {
                 .into_any_element(),
         )
     }
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn run_command_for_rust_file(path: &Path, has_fn_main: bool) -> (String, Option<PathBuf>) {
+    let rustc_cmd = || {
+        let p = sh_quote(&path.to_string_lossy());
+        let bin = format!("/tmp/rscode-run-{}", std::process::id());
+        let b = sh_quote(&bin);
+        (format!("rustc {p} -o {b} && {b}"), path.parent().map(Path::to_path_buf))
+    };
+    let Some(cargo_root) = find_cargo_root(path) else {
+        return rustc_cmd();
+    };
+    let Ok(rel) = path.strip_prefix(&cargo_root) else {
+        return rustc_cmd();
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str == "src/main.rs" {
+        return ("cargo run".to_owned(), Some(cargo_root));
+    }
+    if let Some(rest) = rel_str.strip_prefix("src/bin/") {
+        if let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
+            && !name.contains('/')
+        {
+            return (format!("cargo run --bin {}", sh_quote(name)), Some(cargo_root));
+        }
+    }
+    if let Some(rest) = rel_str.strip_prefix("examples/") {
+        if let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
+            && !name.contains('/')
+        {
+            return (format!("cargo run --example {}", sh_quote(name)), Some(cargo_root));
+        }
+    }
+    // Non-`src/main.rs` file containing `fn main` inside a Cargo folder: run THIS file directly!
+    if has_fn_main {
+        return rustc_cmd();
+    }
+    ("cargo run".to_owned(), Some(cargo_root))
 }
 
 fn find_cargo_root(file: &Path) -> Option<PathBuf> {
