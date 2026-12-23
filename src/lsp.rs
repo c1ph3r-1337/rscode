@@ -50,6 +50,10 @@ pub struct CompletionItem {
     pub label: String,
     pub detail: Option<String>,
     pub insert_text: String,
+    pub filter_text: String,
+    pub sort_text: String,
+    pub kind: u64,
+    pub preselect: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +105,38 @@ pub fn find_rust_analyzer() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn strip_snippet_placeholders(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                // `${1:default}` -> `default`, `${0}` -> ``
+                let start = i + 2;
+                if let Some(end_rel) = s[start..].find('}') {
+                    let inner = &s[start..start + end_rel];
+                    if let Some((_, default)) = inner.split_once(':') {
+                        out.push_str(default);
+                    }
+                    i = start + end_rel + 1;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                i += 2;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn file_uri(path: &Path) -> String {
@@ -544,12 +580,22 @@ fn handle_message(
             let items = arr
                 .into_iter()
                 .flatten()
-                .take(12)
+                .take(200)
                 .filter_map(|item| {
                     let label = item["label"].as_str()?.to_owned();
-                    let insert_text = item["insertText"].as_str().unwrap_or(&label).to_owned();
+                    let raw_insert = item
+                        .get("textEdit")
+                        .and_then(|te| te.get("newText"))
+                        .and_then(Value::as_str)
+                        .or_else(|| item["insertText"].as_str())
+                        .unwrap_or(&label);
+                    let insert_text = strip_snippet_placeholders(raw_insert);
+                    let filter_text = item["filterText"].as_str().unwrap_or(&label).to_owned();
+                    let sort_text = item["sortText"].as_str().unwrap_or(&label).to_owned();
+                    let kind = item["kind"].as_u64().unwrap_or(0);
+                    let preselect = item["preselect"].as_bool().unwrap_or(false);
                     let detail = item["detail"].as_str().map(str::to_owned);
-                    Some(CompletionItem { label, detail, insert_text })
+                    Some(CompletionItem { label, detail, insert_text, filter_text, sort_text, kind, preselect })
                 })
                 .collect();
             let _ = tx.send(LspEvent::Completions { items });

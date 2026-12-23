@@ -91,6 +91,8 @@ pub struct Workbench {
     hover_text: Option<String>,
     completions: Vec<CompletionItem>,
     completion_index: usize,
+    completion_scroll: usize,
+    completion_navigated: bool,
     code_actions: Vec<CodeActionItem>,
     status_toast: Option<String>,
     extensions: Vec<ExtensionInfo>,
@@ -156,6 +158,8 @@ impl Workbench {
             hover_text: None,
             completions: Vec::new(),
             completion_index: 0,
+            completion_scroll: 0,
+            completion_navigated: false,
             code_actions: Vec::new(),
             status_toast: None,
             extensions,
@@ -431,6 +435,8 @@ impl Workbench {
                 LspEvent::Completions { items } => {
                     self.completions = items;
                     self.completion_index = 0;
+                    self.completion_scroll = 0;
+                    self.completion_navigated = false;
                 }
                 LspEvent::Definition { path, line, col } => {
                     self.open_file(path, cx);
@@ -1466,14 +1472,27 @@ impl Workbench {
         };
         let active_comp_count = filtered_completion_indices(&self.completions, &pref_owned).len();
         let mut accepted_completion = false;
+        let vis_comp = 12usize;
         if active_comp_count > 0 {
             if key == "down" {
+                self.completion_navigated = true;
                 self.completion_index = (self.completion_index + 1) % active_comp_count;
+                if self.completion_index >= self.completion_scroll + vis_comp {
+                    self.completion_scroll = self.completion_index + 1 - vis_comp;
+                } else if self.completion_index < self.completion_scroll {
+                    self.completion_scroll = self.completion_index;
+                }
                 cx.notify();
                 return;
             }
             if key == "up" {
+                self.completion_navigated = true;
                 self.completion_index = (self.completion_index + active_comp_count - 1) % active_comp_count;
+                if self.completion_index < self.completion_scroll {
+                    self.completion_scroll = self.completion_index;
+                } else if self.completion_index >= self.completion_scroll + vis_comp {
+                    self.completion_scroll = self.completion_index + 1 - vis_comp;
+                }
                 cx.notify();
                 return;
             }
@@ -1482,7 +1501,10 @@ impl Workbench {
                     .chars()
                     .next()
                     .is_some_and(|c| !c.is_alphanumeric() && c != '_');
-            if key == "tab" || (key == "right" && at_word_end && !pref_owned.is_empty()) {
+            if key == "tab"
+                || (key == "enter" && self.completion_navigated)
+                || (key == "right" && at_word_end && !pref_owned.is_empty())
+            {
                 let idxs = filtered_completion_indices(&self.completions, &pref_owned);
                 if let Some(&ci) = idxs.get(self.completion_index.min(idxs.len() - 1)) {
                     let insert = self.completions[ci].insert_text.clone();
@@ -1503,6 +1525,8 @@ impl Workbench {
             self.last_edit_at = Some(Instant::now());
             self.completions.clear();
             self.completion_index = 0;
+            self.completion_scroll = 0;
+            self.completion_navigated = false;
             self.hover_text = None;
             self.notify_lsp_change();
             cx.notify();
@@ -2298,7 +2322,10 @@ impl Workbench {
             }
         }
 
-        let mut rows = div().flex_1().flex().flex_col().overflow_hidden().pt(px(if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 }));
+        let top_pad = if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 };
+        let mut cursor_anchor: Option<(f32, f32)> = None;
+        let mut extra_codelens_y = 0.0f32;
+        let mut rows = div().flex_1().flex().flex_col().overflow_hidden().pt(px(top_pad));
         for line_idx in start..end {
             let line = &buf.lines[line_idx];
             let is_cursor_line = line_idx == buf.cursor_line;
@@ -2309,6 +2336,7 @@ impl Workbench {
 
             // CodeLens: `▶ Run | ⚙ Debug` right above `fn main()`.
             if main_lines.contains(&line_idx) {
+                extra_codelens_y += self.s(18.0);
                 rows = rows.child(
                     div()
                         .pl(px(gutter_w + self.s(12.0)))
@@ -2572,6 +2600,22 @@ impl Workbench {
                 None
             };
 
+            // Track exact cursor-anchored popup coordinate for VS Code-style suggest widget.
+            if is_cursor_line {
+                let c_vis = caret_visual_idx.unwrap_or(0).min(visual_text.len());
+                let caret_x = self.s(12.0)
+                    + shaped_for_line
+                        .as_ref()
+                        .map(|sl| f32::from(sl.x_for_index(c_vis)))
+                        .unwrap_or(0.0);
+                let row_y = top_pad + extra_codelens_y + (line_idx.saturating_sub(start)) as f32 * line_h;
+                let pref_w = if cur_pref.is_empty() {
+                    0.0
+                } else {
+                    measure_text_x(window, &self.config.font_family, font_sz, &cur_pref)
+                };
+                cursor_anchor = Some((gutter_w + (caret_x - pref_w).max(self.s(12.0)), row_y + line_h));
+            }
             // Draw crisp blinking vertical caret at EXACT GPUI shaped position (zero overlap!).
             if is_cursor_line && self.cursor_blink_on && !buf.find_focused && self.overlay == OverlayMode::None {
                 let c_vis = caret_visual_idx.unwrap_or(0).min(visual_text.len());
@@ -2973,18 +3017,41 @@ impl Workbench {
             (ps, p.to_owned())
         };
         let filtered_comp_idxs = filtered_completion_indices(&self.completions, &comp_pref);
-        let completion_card = (!filtered_comp_idxs.is_empty()).then(|| {
-            let active_idx = self.completion_index.min(filtered_comp_idxs.len() - 1);
+        let completion_card = (!filtered_comp_idxs.is_empty() && !buf.find_focused && self.overlay == OverlayMode::None).then(|| {
+            let vis_rows = 12usize;
+            let total_c = filtered_comp_idxs.len();
+            let active_idx = self.completion_index.min(total_c - 1);
+            let scroll_start = self.completion_scroll.min(total_c.saturating_sub(vis_rows));
+            let card_w = self.s(360.0);
+            let row_h_c = self.s(22.0);
+            let shown_rows = total_c.min(vis_rows);
+            let card_h = shown_rows as f32 * row_h_c + self.s(8.0);
+            let vp = window.viewport_size();
+            let vp_w = f32::from(vp.width);
+            let vp_h = f32::from(vp.height);
+            let side_w = if self.config.sidebar_visible { self.s(self.config.sidebar_width) + 6.0 } else { 0.0 };
+            let ed_w = (vp_w - side_w).max(card_w + 16.0);
+            let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
+            let ed_h = (vp_h - self.s(38.0) - bottom_h).max(160.0);
+            let (ax, ay) = cursor_anchor.unwrap_or((gutter_w + self.s(16.0), self.s(64.0)));
+            let left = ax.min((ed_w - card_w - 10.0).max(8.0)).max(8.0);
+            let top = if ay + card_h <= ed_h - 6.0 {
+                ay + 2.0
+            } else {
+                (ay - line_h - card_h - 2.0).max(6.0)
+            };
+
             div()
+                .id("suggest-widget")
                 .absolute()
-                .bottom(px(self.s(14.0)))
-                .right(px(self.s(18.0)))
-                .w(px(self.s(300.0)))
-                .p(px(self.s(6.0)))
-                .rounded(px(self.s(8.0)))
+                .left(px(left))
+                .top(px(top))
+                .w(px(card_w))
+                .p(px(self.s(4.0)))
+                .rounded(px(self.s(6.0)))
                 .bg(t.elevated_bg)
                 .shadow(vec![BoxShadow {
-                    color: rgba(0x00000077).into(),
+                    color: rgba(0x00000099).into(),
                     offset: point(px(0.0), px(8.0)),
                     blur_radius: px(24.0),
                     spread_radius: px(0.0),
@@ -2992,22 +3059,53 @@ impl Workbench {
                 }])
                 .flex()
                 .flex_col()
-                .children(filtered_comp_idxs.iter().take(8).enumerate().map(|(row_i, &ci)| {
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
+                    cx.stop_propagation();
+                    let dy = match ev.delta {
+                        gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                        gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 22.0).round() as isize,
+                    };
+                    if dy == 0 {
+                        return;
+                    }
+                    let max_s = total_c.saturating_sub(vis_rows);
+                    wb.completion_scroll = (wb.completion_scroll as isize + dy).clamp(0, max_s as isize) as usize;
+                    cx.notify();
+                }))
+                .children(filtered_comp_idxs.iter().enumerate().skip(scroll_start).take(vis_rows).map(|(row_i, &ci)| {
                     let item = &self.completions[ci];
                     let insert = item.insert_text.clone();
                     let is_sel = row_i == active_idx;
+                    let (kind_glyph, kind_color) = completion_kind_badge(item.kind, t);
+                    let match_ranges = fuzzy_match_ranges(&item.label, &comp_pref);
+                    let hl: Vec<(std::ops::Range<usize>, HighlightStyle)> = match_ranges
+                        .into_iter()
+                        .map(|r| {
+                            (
+                                r,
+                                HighlightStyle {
+                                    color: Some(rgba(0x4fc1ffff).into()),
+                                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect();
                     div()
                         .id(("comp-item", row_i))
                         .cursor_pointer()
-                        .px(px(self.s(8.0)))
-                        .py(px(self.s(4.0)))
+                        .h(px(row_h_c))
+                        .px(px(self.s(6.0)))
                         .rounded(px(self.s(4.0)))
                         .bg(if is_sel { t.list_active } else { rgba(0x00000000) })
                         .hover(|d| d.bg(t.list_hover))
                         .flex()
+                        .items_center()
                         .justify_between()
                         .gap(px(self.s(8.0)))
                         .on_click(cx.listener(move |wb, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(b) = &mut wb.editor {
                                 let line = &mut b.lines[b.cursor_line];
                                 if comp_pref_start <= b.cursor_col && line.is_char_boundary(comp_pref_start) && line.is_char_boundary(b.cursor_col) {
@@ -3022,11 +3120,58 @@ impl Workbench {
                             wb.last_edit_at = Some(Instant::now());
                             wb.completions.clear();
                             wb.completion_index = 0;
+                            wb.completion_scroll = 0;
+                            wb.completion_navigated = false;
                             wb.notify_lsp_change();
                             cx.notify();
                         }))
-                        .child(div().text_size(px(self.s(12.0))).text_color(if is_sel { t.accent } else { t.fg }).child(item.label.clone()))
-                        .when_some(item.detail.clone(), |el, det| el.child(div().text_size(px(self.s(10.0))).text_color(t.fg_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(det.chars().take(24).collect::<String>())))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(self.s(6.0)))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(self.s(14.0)))
+                                        .h(px(self.s(14.0)))
+                                        .rounded(px(self.s(3.0)))
+                                        .bg(Rgba { r: kind_color.r, g: kind_color.g, b: kind_color.b, a: 0.18 })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(self.s(9.5)))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(kind_color)
+                                        .child(kind_glyph),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(self.s(12.0)))
+                                        .text_color(if is_sel { t.fg } else { t.fg_muted })
+                                        .child(StyledText::new(SharedString::from(item.label.clone())).with_highlights(hl)),
+                                ),
+                        )
+                        .when_some(item.detail.clone(), |el, det| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(self.s(130.0)))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(self.s(10.5)))
+                                    .text_color(t.fg_muted)
+                                    .child(det),
+                            )
+                        })
                 }))
         });
 
@@ -4186,26 +4331,113 @@ fn word_prefix_at(line: &str, col: usize) -> (usize, &str) {
     (start, &line[start..c])
 }
 
+fn completion_kind_badge(kind: u64, t: &ThemePalette) -> (&'static str, Rgba) {
+    match kind {
+        2 | 3 | 4 => ("f", rgba(0xb180d7ff)),   // Method / Function / Constructor (VS Code purple)
+        5 | 6 | 10 => ("v", rgba(0x75beffff)),  // Field / Variable / Property (VS Code blue)
+        7 | 8 | 22 | 23 => ("S", rgba(0xee9d28ff)), // Class / Interface / Struct / Type (amber)
+        9 => ("M", t.fg_muted),                 // Module
+        11 | 13 | 20 => ("E", rgba(0xee9d28ff)), // Unit / Enum / EnumMember
+        14 => ("k", rgba(0xc792eaff)),          // Keyword
+        15 => ("s", rgba(0x89ddffff)),          // Snippet / Macro
+        21 => ("c", rgba(0xffcb6bff)),          // Constant
+        _ => ("•", rgba(0x75beffff)),
+    }
+}
+
+/// Fuzzy-scores a candidate against `prefix` (inspired by `rokartur/rscode`'s `suggest.rs`).
+/// Higher score = better match; `None` = does not match.
+fn fuzzy_score(target: &str, prefix: &str) -> Option<i32> {
+    if prefix.is_empty() {
+        return Some(0);
+    }
+    let t_low = target.to_lowercase();
+    let p_low = prefix.to_lowercase();
+    if target.starts_with(prefix) {
+        return Some(1000 - (target.len() as i32).min(200));
+    }
+    if t_low.starts_with(&p_low) {
+        return Some(900 - (target.len() as i32).min(200));
+    }
+    if let Some(idx) = t_low.find(&p_low) {
+        return Some(700 - idx as i32 * 4 - (target.len() as i32).min(150));
+    }
+    // Subsequence fuzzy match with word-boundary bonus.
+    let mut score = 400i32;
+    let mut t_iter = t_low.char_indices().peekable();
+    let mut prev_idx: Option<usize> = None;
+    for pch in p_low.chars() {
+        let mut found = None;
+        for (bi, tch) in t_iter.by_ref() {
+            if tch == pch {
+                found = Some(bi);
+                break;
+            }
+        }
+        let bi = found?;
+        if bi == 0 || target.as_bytes().get(bi.saturating_sub(1)).is_some_and(|b| matches!(b, b'_' | b'.' | b':' | b'-')) {
+            score += 20;
+        }
+        if prev_idx.is_some_and(|p| bi == p + 1) {
+            score += 15;
+        } else {
+            score -= 5;
+        }
+        prev_idx = Some(bi);
+    }
+    Some(score - (target.len() as i32).min(120))
+}
+
+/// Returns UTF-8 byte ranges in `label` matching `prefix` for cyan highlight rendering.
+fn fuzzy_match_ranges(label: &str, prefix: &str) -> Vec<std::ops::Range<usize>> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let l_low = label.to_lowercase();
+    let p_low = prefix.to_lowercase();
+    if let Some(pos) = l_low.find(&p_low) {
+        let end = pos + p_low.len();
+        if label.is_char_boundary(pos) && label.is_char_boundary(end) {
+            return vec![pos..end];
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut li = label.char_indices();
+    for pch in p_low.chars() {
+        for (bi, lch) in li.by_ref() {
+            if lch.to_lowercase().next() == Some(pch) {
+                ranges.push(bi..bi + lch.len_utf8());
+                break;
+            }
+        }
+    }
+    ranges
+}
+
 fn filtered_completion_indices(items: &[CompletionItem], prefix: &str) -> Vec<usize> {
     if items.is_empty() {
         return Vec::new();
     }
     if prefix.is_empty() {
-        return (0..items.len()).collect();
+        let mut idxs: Vec<usize> = (0..items.len()).collect();
+        idxs.sort_by(|&a, &b| {
+            items[b]
+                .preselect
+                .cmp(&items[a].preselect)
+                .then_with(|| items[a].sort_text.cmp(&items[b].sort_text))
+        });
+        return idxs;
     }
-    let p_low = prefix.to_lowercase();
-    let mut prefix_hits = Vec::new();
-    let mut sub_hits = Vec::new();
-    for (i, it) in items.iter().enumerate() {
-        let lbl = it.insert_text.to_lowercase();
-        if lbl.starts_with(&p_low) {
-            prefix_hits.push(i);
-        } else if lbl.contains(&p_low) {
-            sub_hits.push(i);
-        }
-    }
-    prefix_hits.extend(sub_hits);
-    prefix_hits
+    let mut scored: Vec<(i32, bool, &str, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| {
+            let s = fuzzy_score(&it.filter_text, prefix).or_else(|| fuzzy_score(&it.label, prefix))?;
+            Some((s, it.preselect, it.sort_text.as_str(), i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(b.2)));
+    scored.into_iter().map(|t| t.3).collect()
 }
 
 fn measure_text_x(window: &Window, font_family: &str, font_sz: f32, text: &str) -> f32 {
