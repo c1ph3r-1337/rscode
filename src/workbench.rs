@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, ClipboardItem, Context, Div, FocusHandle, Focusable, InteractiveElement,
@@ -126,6 +126,8 @@ pub struct Workbench {
     selected_tree_path: Option<PathBuf>,
     context_menu: Option<ExplorerContextMenu>,
     file_clipboard: Option<FileClipboard>,
+    cursor_blink_on: bool,
+    cursor_blink_at: Instant,
 }
 
 impl Workbench {
@@ -187,6 +189,8 @@ impl Workbench {
             selected_tree_path: None,
             context_menu: None,
             file_clipboard: None,
+            cursor_blink_on: true,
+            cursor_blink_at: Instant::now(),
         };
 
         if let Some(target) = initial {
@@ -208,7 +212,13 @@ impl Workbench {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
-                    if is_busy {
+                    let mut should_notify = is_busy;
+                    if (wb.editor.is_some() || wb.bottom_open) && wb.cursor_blink_at.elapsed() >= Duration::from_millis(530) {
+                        wb.cursor_blink_on = !wb.cursor_blink_on;
+                        wb.cursor_blink_at = Instant::now();
+                        should_notify = true;
+                    }
+                    if should_notify {
                         cx.notify();
                     }
                 });
@@ -1049,6 +1059,10 @@ impl Workbench {
             cx.notify();
             return;
         }
+
+        // Reset cursor blink so the caret stays solid while actively typing or moving.
+        self.cursor_blink_on = true;
+        self.cursor_blink_at = Instant::now();
 
         // 2a. Dismiss Explorer context menu on Escape.
         if self.context_menu.is_some() && key == "escape" {
@@ -1994,7 +2008,7 @@ impl Workbench {
             )
     }
 
-    fn render_editor(&self, buf: &BufferState, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_editor(&self, buf: &BufferState, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let line_h = self.s(22.0);
         let font_sz = self.s(self.config.font_size);
@@ -2197,7 +2211,12 @@ impl Workbench {
                 }
             }
             for (col_chars, is_act) in drawn_cols {
-                let gx = self.s(12.0) + col_chars as f32 * font_sz * 0.56;
+                let gx = self.s(12.0)
+                    + if col_chars == 0 {
+                        0.0
+                    } else {
+                        measure_text_x(window, &self.config.font_family, font_sz, &" ".repeat(col_chars))
+                    };
                 code_row = code_row.child(
                     div()
                         .absolute()
@@ -2209,10 +2228,11 @@ impl Workbench {
                 );
             }
 
-            // Draw crisp green vertical caret at approximate column position.
-            if is_cursor_line && !buf.find_focused && self.overlay == OverlayMode::None {
-                let before = &line[..buf.cursor_col.min(line.len())];
-                let caret_x = self.s(12.0) + before.chars().count() as f32 * font_sz * 0.56;
+            // Draw crisp blinking vertical caret at exact measured glyph offset (works for proportional fonts!).
+            if is_cursor_line && self.cursor_blink_on && !buf.find_focused && self.overlay == OverlayMode::None {
+                let ccol = buf.cursor_col.min(line.len());
+                let ccol = if line.is_char_boundary(ccol) { ccol } else { line.len() };
+                let caret_x = self.s(12.0) + measure_text_x(window, &self.config.font_family, font_sz, &line[..ccol]);
                 code_row = code_row.child(
                     div()
                         .absolute()
@@ -2281,6 +2301,13 @@ impl Workbench {
             }
 
             let _ruler_unused = diff_map.get(&line_idx);
+            let editor_origin_x = if self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some()) && !self.config.sidebar_right {
+                self.s(self.config.sidebar_width) + 6.0
+            } else {
+                0.0
+            };
+            let click_code_left = editor_origin_x + gutter_w + self.s(12.0);
+            let click_font = self.config.font_family.clone();
             rows = rows.child(
                 div()
                     .id(("ed-line", line_idx))
@@ -2291,13 +2318,18 @@ impl Workbench {
                     .items_center()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |wb, _: &MouseDownEvent, _, cx| {
+                        cx.listener(move |wb, ev: &MouseDownEvent, window, cx| {
+                            let rel_x = f32::from(ev.position.x) - click_code_left;
                             if let Some(b) = &mut wb.editor {
                                 b.find_focused = false;
                                 b.cursor_line = line_idx;
-                                b.cursor_col = b.lines[line_idx].len();
+                                b.cursor_col = col_from_x(window, &click_font, font_sz, &b.lines[line_idx], rel_x);
                             }
                             wb.terminal_focused = false;
+                            wb.output_focused = false;
+                            wb.context_menu = None;
+                            wb.cursor_blink_on = true;
+                            wb.cursor_blink_at = Instant::now();
                             cx.notify();
                         }),
                     )
@@ -2472,9 +2504,9 @@ impl Workbench {
                                 .flex()
                                 .items_center()
                                 .text_color(t.fg)
-                                .child(q_before)
-                                .when(q_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
-                                .child(q_after)
+                                .when(!q_before.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().child(q_before)))
+                                .when(q_focused && self.cursor_blink_on, |el| el.child(div().flex_none().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
+                                .when(!q_after.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().child(q_after)))
                         }),
                 )
                 .child(div().text_size(px(self.s(11.0))).text_color(if status == "No results" { t.diag_error } else { t.fg_muted }).child(status))
@@ -2607,7 +2639,7 @@ impl Workbench {
             .right_0()
             .top(relative(ratio * 0.94 + 0.03))
             .w(px(self.s(12.0)))
-            .h(px(self.s(3.0)))
+            .h(px(self.s(1.5)))
             .bg(t.git_added);
 
         div()
@@ -3263,6 +3295,7 @@ impl Workbench {
                         el.child(
                             div()
                                 .flex_none()
+                                .w_full()
                                 .h(px(row_h))
                                 .flex()
                                 .items_center()
@@ -3270,16 +3303,19 @@ impl Workbench {
                                 .overflow_hidden()
                                 .child(div().flex_none().text_color(t.accent).child("›"))
                                 .child(if empty && !self.output_focused {
-                                    div().text_color(t.fg_muted).child("Click here to type input…")
+                                    div().flex_1().min_w_0().whitespace_nowrap().text_color(t.fg_muted).child("Click here to type input…")
                                 } else {
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
                                         .flex()
                                         .items_center()
-                                        .whitespace_nowrap()
+                                        .overflow_hidden()
                                         .text_color(t.fg)
-                                        .child(before)
-                                        .when(self.output_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
-                                        .child(after)
+                                        .when(!before.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(before)))
+                                        .when(self.output_focused && self.cursor_blink_on, |el| el.child(div().flex_none().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
+                                        .when(!after.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(after)))
                                 }),
                         )
                     })
@@ -3292,6 +3328,7 @@ impl Workbench {
                         el.child(
                             div()
                                 .flex_none()
+                                .w_full()
                                 .h(px(row_h))
                                 .flex()
                                 .items_center()
@@ -3300,13 +3337,16 @@ impl Workbench {
                                 .child(div().flex_none().text_color(t.accent).child("❯"))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
                                         .flex()
                                         .items_center()
-                                        .whitespace_nowrap()
+                                        .overflow_hidden()
                                         .text_color(t.fg)
-                                        .child(before)
-                                        .when(self.terminal_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
-                                        .child(after),
+                                        .when(!before.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(before)))
+                                        .when(self.terminal_focused && self.cursor_blink_on, |el| el.child(div().flex_none().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
+                                        .when(!after.is_empty(), |el| el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(after))),
                                 ),
                         )
                     }),
@@ -3719,6 +3759,38 @@ impl Workbench {
     }
 }
 
+fn measure_text_x(window: &Window, font_family: &str, font_sz: f32, text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let ts = window.text_system();
+    let f = gpui::font(SharedString::from(font_family.to_owned()));
+    let fid = ts.resolve_font(&f);
+    let mut x = 0.0f32;
+    for ch in text.chars() {
+        x += ts.advance(fid, px(font_sz), ch).map(|s| f32::from(s.width)).unwrap_or(font_sz * 0.56);
+    }
+    x
+}
+
+fn col_from_x(window: &Window, font_family: &str, font_sz: f32, line: &str, rel_x: f32) -> usize {
+    if rel_x <= 0.0 {
+        return 0;
+    }
+    let ts = window.text_system();
+    let f = gpui::font(SharedString::from(font_family.to_owned()));
+    let fid = ts.resolve_font(&f);
+    let mut x = 0.0f32;
+    for (bidx, ch) in line.char_indices() {
+        let adv = ts.advance(fid, px(font_sz), ch).map(|s| f32::from(s.width)).unwrap_or(font_sz * 0.56);
+        if rel_x < x + adv * 0.5 {
+            return bidx;
+        }
+        x += adv;
+    }
+    line.len()
+}
+
 fn increment_file_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     let candidate = dir.join(name);
     if !candidate.exists() {
@@ -3898,7 +3970,7 @@ impl Render for Workbench {
         let t = &self.theme;
         let show_sidebar = self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some());
         let main_area = match &self.editor {
-            Some(buf) => self.render_editor(buf, cx).into_any_element(),
+            Some(buf) => self.render_editor(buf, window, cx).into_any_element(),
             None => self.render_greeter(window, cx).into_any_element(),
         };
         let main_column = div()
