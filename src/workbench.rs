@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use gpui::{
     BoxShadow, ClipboardItem, Context, Div, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, PathPromptOptions, Render, Rgba, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, rgba,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px, relative,
+    rgba,
 };
 
 use crate::config::{AppConfig, launch_terminal};
@@ -106,7 +107,11 @@ pub struct Workbench {
     terminal_cwd: Option<PathBuf>,
     output_lines: Arc<Mutex<Vec<String>>>,
     output_scroll: usize,
+    output_focused: bool,
+    output_input: String,
+    output_cursor: usize,
     run_running: Arc<Mutex<bool>>,
+    run_stdin: Arc<Mutex<Option<ChildStdin>>>,
     resizing_sidebar: bool,
     sidebar_tab: SidebarTab,
     ext_query: String,
@@ -163,7 +168,11 @@ impl Workbench {
             terminal_cwd: None,
             output_lines: Arc::new(Mutex::new(Vec::new())),
             output_scroll: 0,
+            output_focused: false,
+            output_input: String::new(),
+            output_cursor: 0,
             run_running: Arc::new(Mutex::new(false)),
+            run_stdin: Arc::new(Mutex::new(None)),
             resizing_sidebar: false,
             sidebar_tab: SidebarTab::Explorer,
             ext_query: String::new(),
@@ -739,10 +748,18 @@ impl Workbench {
             BottomTab::Terminal => self.terminal_lines.clone(),
         };
         let running = self.run_running.clone();
+        let stdin_slot = self.run_stdin.clone();
         self.bottom_open = true;
         self.bottom_tab = target_tab;
         if target_tab == BottomTab::Output {
             lines.lock().unwrap().clear();
+            self.output_input.clear();
+            self.output_cursor = 0;
+            self.output_focused = true;
+            self.terminal_focused = false;
+            if let Some(buf) = &mut self.editor {
+                buf.find_focused = false;
+            }
         }
         *running.lock().unwrap() = true;
         lines.lock().unwrap().push(format!("› {cmd}"));
@@ -753,20 +770,52 @@ impl Workbench {
             let result = Command::new("bash")
                 .args(["--noprofile", "--norc", "-c", &cmd])
                 .current_dir(&cwd)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn();
             match result {
                 Ok(mut child) => {
+                    *stdin_slot.lock().unwrap() = child.stdin.take();
                     let out_lines = lines.clone();
-                    let stdout_handle = child.stdout.take().map(|stdout| {
+                    let stdout_handle = child.stdout.take().map(|mut stdout| {
                         std::thread::spawn(move || {
-                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                                let mut buf = out_lines.lock().unwrap();
-                                buf.push(line);
-                                if buf.len() > 400 {
-                                    let drain = buf.len() - 400;
-                                    buf.drain(0..drain);
+                            // Stream chunks so prompts without trailing `\n` (e.g. `print!`) appear immediately!
+                            let mut buf_bytes = [0u8; 1024];
+                            let mut partial = String::new();
+                            while let Ok(n) = stdout.read(&mut buf_bytes) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let chunk = String::from_utf8_lossy(&buf_bytes[..n]);
+                                let mut out = out_lines.lock().unwrap();
+                                for ch in chunk.chars() {
+                                    if ch == '\r' {
+                                        continue;
+                                    }
+                                    if ch == '\n' {
+                                        if !partial.is_empty() {
+                                            if let Some(last) = out.last_mut() {
+                                                last.clear();
+                                                last.push_str(&partial);
+                                            }
+                                            partial.clear();
+                                        }
+                                        out.push(String::new());
+                                    } else {
+                                        if partial.is_empty() {
+                                            out.push(String::new());
+                                        }
+                                        partial.push(ch);
+                                        if let Some(last) = out.last_mut() {
+                                            last.clear();
+                                            last.push_str(&partial);
+                                        }
+                                    }
+                                }
+                                if out.len() > 400 {
+                                    let drain = out.len() - 400;
+                                    out.drain(0..drain);
                                 }
                             }
                         })
@@ -785,6 +834,7 @@ impl Workbench {
                         })
                     });
                     let status = child.wait();
+                    *stdin_slot.lock().unwrap() = None;
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -802,6 +852,7 @@ impl Workbench {
                     }
                 }
                 Err(e) => {
+                    *stdin_slot.lock().unwrap() = None;
                     lines.lock().unwrap().push(format!("Failed to start: {e}"));
                 }
             }
@@ -1227,6 +1278,79 @@ impl Workbench {
                     if self.terminal_input.is_char_boundary(pos) {
                         self.terminal_input.insert_str(pos, ch);
                         self.terminal_cursor = pos + ch.len();
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // 3c. Interactive stdin for running programs in the Output tab!
+        if self.bottom_open
+            && self.bottom_tab == BottomTab::Output
+            && self.output_focused
+            && *self.run_running.lock().unwrap()
+        {
+            let prev_boundary = |s: &str, idx: usize| -> usize {
+                let mut i = idx.saturating_sub(1);
+                while i > 0 && !s.is_char_boundary(i) {
+                    i -= 1;
+                }
+                i
+            };
+            let next_boundary = |s: &str, idx: usize| -> usize {
+                let mut i = (idx + 1).min(s.len());
+                while i < s.len() && !s.is_char_boundary(i) {
+                    i += 1;
+                }
+                i
+            };
+            match key {
+                "escape" => self.output_focused = false,
+                "left" => self.output_cursor = prev_boundary(&self.output_input, self.output_cursor.min(self.output_input.len())),
+                "right" => self.output_cursor = next_boundary(&self.output_input, self.output_cursor.min(self.output_input.len())),
+                "home" => self.output_cursor = 0,
+                "end" => self.output_cursor = self.output_input.len(),
+                "backspace" => {
+                    let cur = self.output_cursor.min(self.output_input.len());
+                    if cur > 0 {
+                        let prev = prev_boundary(&self.output_input, cur);
+                        self.output_input.drain(prev..cur);
+                        self.output_cursor = prev;
+                    }
+                }
+                "delete" => {
+                    let cur = self.output_cursor.min(self.output_input.len());
+                    if cur < self.output_input.len() {
+                        let next = next_boundary(&self.output_input, cur);
+                        self.output_input.drain(cur..next);
+                    }
+                }
+                _ if ctrl && key.eq_ignore_ascii_case("u") => {
+                    self.output_input.clear();
+                    self.output_cursor = 0;
+                }
+                _ if ctrl && key.eq_ignore_ascii_case("d") => {
+                    // Send EOF to running process stdin.
+                    *self.run_stdin.lock().unwrap() = None;
+                }
+                "enter" => {
+                    let line = std::mem::take(&mut self.output_input);
+                    self.output_cursor = 0;
+                    self.output_scroll = 0;
+                    self.output_lines.lock().unwrap().push(format!("› {line}"));
+                    if let Some(stdin) = self.run_stdin.lock().unwrap().as_mut() {
+                        let _ = stdin.write_all(line.as_bytes());
+                        let _ = stdin.write_all(b"\n");
+                        let _ = stdin.flush();
+                    }
+                }
+                _ if !ctrl && let Some(ch) = &ks.key_char => {
+                    let pos = self.output_cursor.min(self.output_input.len());
+                    if self.output_input.is_char_boundary(pos) {
+                        self.output_input.insert_str(pos, ch);
+                        self.output_cursor = pos + ch.len();
                     }
                 }
                 _ => {}
@@ -2156,11 +2280,7 @@ impl Workbench {
                 );
             }
 
-            let ruler_color = diff_map.get(&line_idx).copied().map(|gs| match gs {
-                GitState::Added | GitState::Untracked => t.git_added,
-                GitState::Modified => t.git_modified,
-                GitState::Deleted => t.git_deleted,
-            });
+            let _ruler_unused = diff_map.get(&line_idx);
             rows = rows.child(
                 div()
                     .id(("ed-line", line_idx))
@@ -2197,40 +2317,7 @@ impl Workbench {
                             .text_color(if is_cursor_line { t.accent } else { t.line_number })
                             .child((line_idx + 1).to_string()),
                     )
-                    .child(code_row)
-                    // Right-edge overview ruler tick (`editorOverviewRuler.addedForeground` / modified / deleted / diag).
-                    .when(ruler_color.is_some() || has_error || has_warn || !line_find_spans.is_empty(), |el| {
-                        let c = ruler_color.unwrap_or_else(|| {
-                            if has_error {
-                                t.diag_error
-                            } else if has_warn {
-                                t.diag_warn
-                            } else {
-                                t.find_match
-                            }
-                        });
-                        el.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px((line_h - self.s(3.0)) * 0.5))
-                                .w(px(self.s(11.0)))
-                                .h(px(self.s(3.0)))
-                                .bg(c),
-                        )
-                    })
-                    // Subtle cursor-position green tick matching `editorOverviewRuler.addedForeground` when no git diff is present on that line.
-                    .when(is_cursor_line && ruler_color.is_none() && !has_error && !has_warn && line_find_spans.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px((line_h - self.s(3.0)) * 0.5))
-                                .w(px(self.s(11.0)))
-                                .h(px(self.s(3.0)))
-                                .bg(t.git_added),
-                        )
-                    }),
+                    .child(code_row),
             );
         }
 
@@ -2506,6 +2593,23 @@ impl Workbench {
                 }))
         });
 
+        let total_f = buf.lines.len().max(1) as f32;
+        let max_scroll_f = buf.lines.len().saturating_sub(1).max(1) as f32;
+        let ratio = if buf.lines.len() <= 1 {
+            0.5
+        } else if buf.scroll_line > 0.0 {
+            (buf.scroll_line / max_scroll_f).clamp(0.0, 1.0)
+        } else {
+            (buf.cursor_line as f32 / (total_f - 1.0).max(1.0)).clamp(0.0, 1.0)
+        };
+        let overview_indicator = div()
+            .absolute()
+            .right_0()
+            .top(relative(ratio * 0.94 + 0.03))
+            .w(px(self.s(12.0)))
+            .h(px(self.s(3.0)))
+            .bg(t.git_added);
+
         div()
             .id("editor-container")
             .relative()
@@ -2532,6 +2636,7 @@ impl Workbench {
                 }
             }))
             .child(rows)
+            .child(overview_indicator)
             .children(sticky_overlay)
             .children(find_bar)
             .children(hover_card)
@@ -2956,7 +3061,10 @@ impl Workbench {
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let tab = self.bottom_tab;
+        let running = *self.run_running.lock().unwrap();
+        let show_output_input = tab == BottomTab::Output && running;
         let vis_rows: usize = match tab {
+            BottomTab::Output if show_output_input => 7,
             BottomTab::Output => 8,
             BottomTab::Terminal => 7,
         };
@@ -2982,7 +3090,6 @@ impl Workbench {
         };
         let max_scroll = total_lines.saturating_sub(vis_rows);
         let row_h = self.s(20.0);
-        let running = *self.run_running.lock().unwrap();
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
@@ -3008,6 +3115,14 @@ impl Workbench {
                 cx.listener(move |wb, _, _, cx| {
                     if wb.bottom_tab == BottomTab::Terminal {
                         wb.terminal_focused = true;
+                        wb.output_focused = false;
+                        if let Some(b) = &mut wb.editor {
+                            b.find_focused = false;
+                        }
+                        cx.notify();
+                    } else if wb.bottom_tab == BottomTab::Output {
+                        wb.output_focused = true;
+                        wb.terminal_focused = false;
                         if let Some(b) = &mut wb.editor {
                             b.find_focused = false;
                         }
@@ -3031,11 +3146,13 @@ impl Workbench {
                             .child(tab_btn("tab-output", if running { "Output •" } else { "Output" }, tab == BottomTab::Output).on_click(cx.listener(|wb, _, _, cx| {
                                 wb.bottom_tab = BottomTab::Output;
                                 wb.terminal_focused = false;
+                                wb.output_focused = *wb.run_running.lock().unwrap();
                                 cx.notify();
                             })))
                             .child(tab_btn("tab-terminal", "Terminal", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
                                 wb.bottom_tab = BottomTab::Terminal;
                                 wb.terminal_focused = true;
+                                wb.output_focused = false;
                                 if let Some(b) = &mut wb.editor {
                                     b.find_focused = false;
                                 }
@@ -3080,6 +3197,7 @@ impl Workbench {
                                     .on_click(cx.listener(|wb, _, _, cx| {
                                         wb.bottom_open = false;
                                         wb.terminal_focused = false;
+                                        wb.output_focused = false;
                                         cx.notify();
                                     })),
                             ),
@@ -3135,6 +3253,36 @@ impl Workbench {
                             .overflow_hidden()
                             .child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(color).child(line))
                     }))
+                    .when(show_output_input, |el| {
+                        let cur = self.output_cursor.min(self.output_input.len());
+                        let cur = if self.output_input.is_char_boundary(cur) { cur } else { self.output_input.len() };
+                        let (before, after) = self.output_input.split_at(cur);
+                        let before = before.to_owned();
+                        let after = after.to_owned();
+                        let empty = self.output_input.is_empty();
+                        el.child(
+                            div()
+                                .flex_none()
+                                .h(px(row_h))
+                                .flex()
+                                .items_center()
+                                .gap(px(self.s(6.0)))
+                                .overflow_hidden()
+                                .child(div().flex_none().text_color(t.accent).child("›"))
+                                .child(if empty && !self.output_focused {
+                                    div().text_color(t.fg_muted).child("Click here to type input…")
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_color(t.fg)
+                                        .child(before)
+                                        .when(self.output_focused, |el| el.child(div().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)))
+                                        .child(after)
+                                }),
+                        )
+                    })
                     .when(tab == BottomTab::Terminal, |el| {
                         let cur = self.terminal_cursor.min(self.terminal_input.len());
                         let cur = if self.terminal_input.is_char_boundary(cur) { cur } else { self.terminal_input.len() };
