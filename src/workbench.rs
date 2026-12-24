@@ -4678,32 +4678,19 @@ impl Workbench {
                             wb.ext_scroll = (wb.ext_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
                             cx.notify();
                         }))
-                        .when(!want_themes && q.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(self.s(14.0)))
-                                    .py(px(self.s(6.0)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .min_w_0()
-                                            .child(div().text_size(px(self.s(12.5))).text_color(t.fg).text_ellipsis().overflow_hidden().whitespace_nowrap().child("rust-analyzer (LSP)"))
-                                            .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })),
-                                    )
-                                    .child(div().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error })),
-                            )
-                        })
                         .children(filtered.into_iter().enumerate().skip(ext_start).take(32).map(|(i, ext)| {
                             let ext_id = ext.id.clone();
+                            let is_ra = ext.id.eq_ignore_ascii_case("rust-lang.rust-analyzer");
                             let is_sel = self.selected_ext_id.as_deref() == Some(ext.id.as_str());
                             let is_disabled = self.config.is_extension_disabled(&ext.id);
                             let upd_ver = updates_snap.get(&ext.id).and_then(|v| v.clone());
                             let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
                             let icon_path = ext.icon_path.clone();
+                            let subtitle = if is_ra && !is_disabled {
+                                format!("{}  •  {}", ext.version, if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })
+                            } else {
+                                format!("{}  {}", ext.publisher, ext.version)
+                            };
                             div()
                                 .id(("sb-ext", i))
                                 .cursor_pointer()
@@ -4767,11 +4754,14 @@ impl Workbench {
                                                 .when(is_disabled, |el| {
                                                     el.child(div().flex_none().text_size(px(self.s(9.5))).text_color(t.fg_muted).child("off"))
                                                 })
-                                                .when(ext.active && !is_disabled, |el| {
+                                                .when(is_ra && !is_disabled, |el| {
+                                                    el.child(div().flex_none().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error }))
+                                                })
+                                                .when(ext.active && !is_disabled && !is_ra, |el| {
                                                     el.child(div().flex_none().size(px(self.s(6.0))).rounded_full().bg(t.accent))
                                                 }),
                                         )
-                                        .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}  {}", ext.publisher, ext.version))),
+                                        .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(subtitle)),
                                 )
                         })),
                 );
@@ -6993,7 +6983,17 @@ fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
             preset: Some((*name).to_owned()),
         });
     }
-    // Discover installed VS Code extensions, deduplicating by ID (keep highest version!).
+    // Discover ONLY extensions that genuinely work natively inside rscode (deduplicated by ID, newest version).
+    // Non-native VS Code JS/TS extensions and non-built-in theme JSONs are intentionally excluded.
+    let is_native_ext = |id: &str| {
+        matches!(
+            id.to_ascii_lowercase().as_str(),
+            "rust-lang.rust-analyzer"
+                | "tamasfe.even-better-toml"
+                | "fill-labs.dependi"
+                | "pkief.material-icon-theme"
+        )
+    };
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let ext_json = home.join(".vscode/extensions/extensions.json");
     let mut by_id: HashMap<String, (String, PathBuf)> = HashMap::new();
@@ -7002,7 +7002,7 @@ fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
     {
         for e in entries {
             let id = e["identifier"]["id"].as_str().unwrap_or_default().to_owned();
-            if id.is_empty() {
+            if id.is_empty() || !is_native_ext(&id) {
                 continue;
             }
             let ver = e["version"].as_str().unwrap_or("0.0.0").to_owned();
