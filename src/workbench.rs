@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -968,7 +968,7 @@ impl Workbench {
             .and_then(|p| p.parent())
             .map(Path::to_path_buf)
             .or_else(|| self.workspace.clone())
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
+            .unwrap_or_else(crate::platform::home_dir)
     }
 
     fn crate_checker_enabled(&self) -> bool {
@@ -1313,13 +1313,7 @@ impl Workbench {
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let trashed = if !permanent {
-            Command::new("gio")
-                .args(["trash", "--"])
-                .arg(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            crate::platform::trash_path(path)
         } else {
             false
         };
@@ -1469,11 +1463,7 @@ impl Workbench {
         *self.run_gen.lock().unwrap() += 1;
         *self.run_stdin.lock().unwrap() = None;
         if let Some(pgid) = self.run_pgid.lock().unwrap().take() {
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{pgid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            crate::platform::kill_process_tree(pgid);
         }
         *self.run_running.lock().unwrap() = false;
     }
@@ -1499,9 +1489,9 @@ impl Workbench {
         {
             let target = arg.trim();
             let next = if target.is_empty() || target == "~" {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+                crate::platform::home_dir()
             } else if let Some(rest) = target.strip_prefix("~/") {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())).join(rest)
+                crate::platform::home_dir().join(rest)
             } else {
                 let p = PathBuf::from(target);
                 if p.is_absolute() { p } else { cwd.join(p) }
@@ -1548,17 +1538,8 @@ impl Workbench {
         lines.lock().unwrap().push(format!("› {cmd}"));
 
         std::thread::spawn(move || {
-            use std::os::unix::process::CommandExt;
             let started = std::time::Instant::now();
-            // Fast non-login shell (`--noprofile --norc`) in its own process group so killing stops cargo + child binary.
-            let result = Command::new("bash")
-                .args(["--noprofile", "--norc", "-c", &cmd])
-                .current_dir(&cwd)
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
+            let result = crate::platform::shell_command(&cmd, &cwd).spawn();
             match result {
                 Ok(mut child) => {
                     let is_current = || *gen_slot.lock().unwrap() == my_gen;
@@ -1566,7 +1547,7 @@ impl Workbench {
                         *pgid_slot.lock().unwrap() = Some(child.id());
                         *stdin_slot.lock().unwrap() = child.stdin.take();
                     } else {
-                        let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
+                        crate::platform::kill_process_tree(child.id());
                         let _ = child.wait();
                         return;
                     }
@@ -5922,7 +5903,7 @@ impl Workbench {
                                                 .hover(|d| d.underline())
                                                 .on_click(move |_, _, _| {
                                                     if crate::security::is_safe_external_url(&url) {
-                                                        let _ = Command::new("xdg-open").arg("--").arg(&url).spawn();
+                                                        crate::platform::open_external_url(&url);
                                                     }
                                                 })
                                                 .child("Repository ↗"),
@@ -7326,14 +7307,21 @@ impl Workbench {
 }
 
 fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 fn run_command_for_rust_file(path: &Path, has_fn_main: bool) -> (String, Option<PathBuf>) {
     let rustc_cmd = || {
         let p = sh_quote(&path.to_string_lossy());
-        let bin = format!("/tmp/rscode-run-{}", std::process::id());
-        let b = sh_quote(&bin);
+        let bin = crate::platform::temp_run_bin();
+        let b = sh_quote(&bin.to_string_lossy());
         (format!("rustc {p} -o {b} && {b}"), path.parent().map(Path::to_path_buf))
     };
     let Some(cargo_root) = find_cargo_root(path) else {
@@ -7569,7 +7557,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 fn material_icons_dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = crate::platform::home_dir();
         for parent in [home.join(".rscode/extensions"), home.join(".vscode/extensions")] {
             let Ok(entries) = std::fs::read_dir(parent) else { continue };
             let mut found: Vec<PathBuf> = entries
@@ -7746,7 +7734,7 @@ fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
                 | "pkief.material-icon-theme"
         )
     };
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = crate::platform::home_dir();
     let ext_json = home.join(".vscode/extensions/extensions.json");
     let mut by_id: HashMap<String, (String, PathBuf)> = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(ext_json)
@@ -7839,37 +7827,44 @@ impl Focusable for Workbench {
 }
 
 fn resolve_italic_font_family(family: &str) -> String {
-    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(family).cloned() {
-        return hit;
+    #[cfg(not(target_os = "linux"))]
+    {
+        family.to_owned()
     }
-    let has_italic = |fam: &str| -> bool {
-        Command::new("fc-match")
-            .args([format!("{fam}:italic"), "--format=%{family}\n%{style}".into()])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .is_some_and(|out| {
-                let mut lines = out.lines();
-                let matched_fam = lines.next().unwrap_or("");
-                let style = lines.next().unwrap_or("");
-                matched_fam.eq_ignore_ascii_case(fam) && (style.contains("Italic") || style.contains("Oblique"))
-            })
-    };
-    let resolved = if has_italic(family) {
-        family.to_owned()
-    } else if family.eq_ignore_ascii_case("SF Pro Rounded") && has_italic("SF Pro Display") {
-        "SF Pro Display".to_owned()
-    } else if has_italic("Inter Display") {
-        "Inter Display".to_owned()
-    } else if has_italic("Noto Sans") {
-        "Noto Sans".to_owned()
-    } else {
-        family.to_owned()
-    };
-    cache.lock().unwrap().insert(family.to_owned(), resolved.clone());
-    resolved
+    #[cfg(target_os = "linux")]
+    {
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().unwrap().get(family).cloned() {
+            return hit;
+        }
+        let has_italic = |fam: &str| -> bool {
+            Command::new("fc-match")
+                .args([format!("{fam}:italic"), "--format=%{family}\n%{style}".into()])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|out| {
+                    let mut lines = out.lines();
+                    let matched_fam = lines.next().unwrap_or("");
+                    let style = lines.next().unwrap_or("");
+                    matched_fam.eq_ignore_ascii_case(fam) && (style.contains("Italic") || style.contains("Oblique"))
+                })
+        };
+        let resolved = if has_italic(family) {
+            family.to_owned()
+        } else if family.eq_ignore_ascii_case("SF Pro Rounded") && has_italic("SF Pro Display") {
+            "SF Pro Display".to_owned()
+        } else if has_italic("Inter Display") {
+            "Inter Display".to_owned()
+        } else if has_italic("Noto Sans") {
+            "Noto Sans".to_owned()
+        } else {
+            family.to_owned()
+        };
+        cache.lock().unwrap().insert(family.to_owned(), resolved.clone());
+        resolved
+    }
 }
 
 struct QuickOpenItem {

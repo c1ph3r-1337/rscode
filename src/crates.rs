@@ -29,13 +29,9 @@ struct CachedCrate {
 }
 
 fn cache_file_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
-        });
-    base.join("rscode-custom").join("crates_cache.json")
+    crate::platform::cache_base_dir()
+        .join("rscode-custom")
+        .join("crates_cache.json")
 }
 
 fn now_secs() -> u64 {

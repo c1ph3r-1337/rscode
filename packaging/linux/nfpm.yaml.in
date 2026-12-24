@@ -1,0 +1,44 @@
+name: rscode
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${VERSION}"
+section: devel
+priority: optional
+maintainer: "c1ph3r-1337 <c1ph3r13337@users.noreply.github.com>"
+description: "Fast native Rust code editor built with GPUI"
+vendor: RSCode
+homepage: https://github.com/c1ph3r-1337/rscode
+license: MIT
+contents:
+  - src: target/release/rscode
+    dst: /usr/bin/rscode
+    file_info:
+      mode: 0755
+  - src: packaging/linux/rscode.desktop
+    dst: /usr/share/applications/rscode.desktop
+    file_info:
+      mode: 0644
+  - src: assets/rscode-logo.png
+    dst: /usr/share/icons/hicolor/512x512/apps/rscode.png
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/rscode/README.md
+    file_info:
+      mode: 0644
+overrides:
+  deb:
+    recommends:
+      - rust-analyzer
+      - curl
+  rpm:
+    recommends:
+      - rust-analyzer
+      - curl
+  archlinux:
+    depends:
+      - fontconfig
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - vulkan-icd-loader

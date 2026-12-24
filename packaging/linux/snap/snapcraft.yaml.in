@@ -1,0 +1,24 @@
+name: rscode
+base: core24
+version: '@VERSION@'
+summary: Fast native Rust code editor built with GPUI
+description: |
+  RSCode is a lightweight, native Rust code editor built with GPUI, tailored for
+  Rust development with rust-analyzer and TOML/Taplo LSP support.
+grade: stable
+confinement: classic
+icon: rscode-logo.png
+
+apps:
+  rscode:
+    command: bin/rscode
+    desktop: share/applications/rscode.desktop
+
+parts:
+  rscode:
+    plugin: dump
+    source: stage-snap
+    organize:
+      rscode: bin/rscode
+      rscode.desktop: share/applications/rscode.desktop
+      rscode-logo.png: share/icons/hicolor/512x512/apps/rscode.png

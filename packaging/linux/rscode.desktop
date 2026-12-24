@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=RSCode
+Comment=Fast native Rust code editor built with GPUI
+Exec=rscode %F
+Icon=rscode
+Terminal=false
+Type=Application
+Categories=Development;IDE;TextEditor;
+MimeType=text/rust;text/x-toml;text/plain;
+StartupWMClass=rscode

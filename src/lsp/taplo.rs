@@ -32,13 +32,15 @@ impl TaploBackend {
 }
 
 pub fn find_taplo_backend() -> Option<TaploBackend> {
-    if let Some(bin) = find_on_path("taplo").or_else(|| {
-        std::env::var_os("HOME").map(PathBuf::from).map(|h| h.join(".cargo/bin/taplo")).filter(|p| p.is_file())
+    let taplo_exe = crate::platform::exe_name("taplo");
+    if let Some(bin) = find_on_path(&taplo_exe).or_else(|| {
+        let p = crate::platform::home_dir().join(".cargo/bin").join(&taplo_exe);
+        p.is_file().then_some(p)
     }) {
         return Some(TaploBackend::NativeBinary(bin));
     }
 
-    let node = find_on_path("node")?;
+    let node = find_on_path(&crate::platform::exe_name("node"))?;
     let server_js = find_bundled_even_better_toml_server()?;
     Some(TaploBackend::NodeBundledServer { node, server_js })
 }
@@ -55,7 +57,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 }
 
 fn find_bundled_even_better_toml_server() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = crate::platform::home_dir();
     let roots = [
         home.join(".vscode/extensions"),
         home.join(".vscode-oss/extensions"),

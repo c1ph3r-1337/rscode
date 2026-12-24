@@ -1,0 +1,28 @@
+app-id: io.github.c1ph3r_1337.rscode
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: rscode
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: rscode
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 rscode /app/bin/rscode
+      - install -Dm644 rscode.desktop /app/share/applications/io.github.c1ph3r_1337.rscode.desktop
+      - sed -i 's/^Icon=rscode$/Icon=io.github.c1ph3r_1337.rscode/' /app/share/applications/io.github.c1ph3r_1337.rscode.desktop
+      - install -Dm644 rscode-logo.png /app/share/icons/hicolor/512x512/apps/io.github.c1ph3r_1337.rscode.png
+    sources:
+      - type: file
+        path: rscode
+      - type: file
+        path: rscode.desktop
+      - type: file
+        path: rscode-logo.png

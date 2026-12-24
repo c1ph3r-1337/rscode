@@ -60,13 +60,9 @@ pub fn is_safe_delete_path(path: &Path, workspace: Option<&Path>) -> Result<(), 
     if target.parent().is_none() {
         return Err("Refusing to delete filesystem root".into());
     }
-    if let Some(home_os) = std::env::var_os("HOME")
-        && !home_os.is_empty()
-    {
-        let home = norm(Path::new(&home_os));
-        if target == home {
-            return Err("Refusing to delete home directory".into());
-        }
+    let home = norm(&crate::platform::home_dir());
+    if target == home {
+        return Err("Refusing to delete home directory".into());
     }
     if let Some(ws) = workspace
         && target == norm(ws)

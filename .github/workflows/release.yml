@@ -4,44 +4,378 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string override (e.g. 0.2.1)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build-linux-x86_64:
+  meta:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            V="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${V}"
+
+  windows-x64:
+    needs: meta
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux GUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
-            libvulkan-dev pkg-config cmake
+      - uses: Swatinem/rust-cache@v2
+
       - name: Run tests
         run: cargo test --locked
+
       - name: Build release binary
         run: cargo build --release --locked
-      - name: Package release assets
+
+      - name: Generate Windows icon (rscode.ico)
+        shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          python -m pip install --quiet pillow
+          python -c "from PIL import Image; img = Image.open('assets/rscode-logo.png').convert('RGBA'); img.save('dist/rscode.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Optional Authenticode signing
+        if: ${{ env.HAS_CERT == 'true' }}
+        env:
+          HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+          CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $certPath = "$env:RUNNER_TEMP\cert.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_PFX))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /f $certPath /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target\release\rscode.exe
+          Remove-Item $certPath -Force
+
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          $stage = "dist\rscode-$ver-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+          Copy-Item "target\release\rscode.exe" "$stage\rscode.exe"
+          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "assets\rscode-logo.png" "$stage\assets\rscode-logo.png"
+          Compress-Archive -Path "$stage" -DestinationPath "dist\rscode-$ver-windows-x64-portable.zip" -Force
+          Remove-Item -Recurse -Force "$stage"
+
+      - name: Build user & all-users installers (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          & $iscc "/DMode=user"   "/DVersion=$ver" "/Odist" "packaging\windows\rscode.iss"
+          & $iscc "/DMode=system" "/DVersion=$ver" "/Odist" "packaging\windows\rscode.iss"
+          Remove-Item "dist\rscode.ico" -Force
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: dist/*
+
+  macos:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+          - runner: macos-latest
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Assemble RSCode.app, DMG, and ZIP
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist
+          APP="dist/RSCode.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/release/rscode "${APP}/Contents/MacOS/rscode"
+          chmod +x "${APP}/Contents/MacOS/rscode"
+          sed "s/@VERSION@/${VER}/g" packaging/macos/Info.plist.in > "${APP}/Contents/Info.plist"
+
+          ICONSET="$(mktemp -d)/rscode.iconset"
+          mkdir -p "${ICONSET}"
+          for sz in 16 32 128 256 512; do
+            sips -z "${sz}" "${sz}" assets/rscode-logo.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            dbl=$((sz * 2))
+            if [ "${dbl}" -le 1024 ]; then
+              sips -z "${dbl}" "${dbl}" assets/rscode-logo.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+            fi
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/rscode.icns"
+
+          # Ad-hoc sign so Gatekeeper allows local override on Apple Silicon.
+          codesign --force --deep --sign - "${APP}"
+
+          DMG_STAGE="$(mktemp -d)"
+          cp -R "${APP}" "${DMG_STAGE}/RSCode.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "RSCode" -srcfolder "${DMG_STAGE}" -ov -format UDZO \
+            "dist/rscode-${VER}-macos-${ARCH}.dmg"
+
+          ditto -c -k --keepParent "${APP}" "dist/rscode-${VER}-macos-${ARCH}.zip"
+          rm -rf "${APP}" "${DMG_STAGE}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: dist/*
+
+  linux-core:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
+            nfpm_dl_arch: x86_64
+            nfpm_ver: "2.41.1"
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+            nfpm_dl_arch: arm64
+            nfpm_ver: "2.41.1"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
+            libvulkan-dev pkg-config cmake file zsync
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tar.gz archive & standalone binary
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist bin-out
+          cp target/release/rscode bin-out/rscode
+          chmod +x bin-out/rscode
+
           STAGE="$(mktemp -d)"
-          PKG="${STAGE}/rscode-linux-x86_64"
+          PKG="${STAGE}/rscode-linux-${ARCH}"
           mkdir -p "${PKG}/assets"
           cp target/release/rscode "${PKG}/rscode"
           cp README.md install.sh "${PKG}/"
           chmod +x "${PKG}/rscode" "${PKG}/install.sh"
           cp assets/rscode-logo.png "${PKG}/assets/"
-          tar -czf rscode-linux-x86_64.tar.gz -C "${STAGE}" rscode-linux-x86_64
-          cp target/release/rscode rscode-linux-x86_64
-          sha256sum rscode-linux-x86_64.tar.gz rscode-linux-x86_64 > SHA256SUMS.txt
-      - name: Upload GitHub Release
+          tar -czf "dist/rscode-${VER}-linux-${ARCH}.tar.gz" -C "${STAGE}" "rscode-linux-${ARCH}"
+          rm -rf "${STAGE}"
+
+      - name: Package .deb, .rpm, and Arch .pkg.tar.zst (nfpm)
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          NFPM_ARCH: ${{ matrix.deb_arch }}
+          NFPM_DL_ARCH: ${{ matrix.nfpm_dl_arch }}
+          NFPM_VER: ${{ matrix.nfpm_ver }}
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_${NFPM_DL_ARCH}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          sed -e "s/\${VERSION}/${VER}/g" -e "s/\${NFPM_ARCH}/${NFPM_ARCH}/g" \
+            packaging/linux/nfpm.yaml.in > /tmp/nfpm.yaml
+          nfpm pkg -f /tmp/nfpm.yaml -p deb -t "dist/rscode_${VER}_${NFPM_ARCH}.deb"
+          nfpm pkg -f /tmp/nfpm.yaml -p rpm -t "dist/rscode-${VER}-1.${ARCH}.rpm"
+          nfpm pkg -f /tmp/nfpm.yaml -p archlinux -t "dist/rscode-${VER}-1-${ARCH}.pkg.tar.zst"
+
+      - name: Package AppImage + .zsync update metadata
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          APPDIR="$(mktemp -d)/RSCode.AppDir"
+          mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" "${APPDIR}/usr/share/icons/hicolor/512x512/apps"
+          cp target/release/rscode "${APPDIR}/usr/bin/rscode"
+          chmod +x "${APPDIR}/usr/bin/rscode"
+          cp packaging/linux/rscode.desktop "${APPDIR}/rscode.desktop"
+          cp packaging/linux/rscode.desktop "${APPDIR}/usr/share/applications/rscode.desktop"
+          cp assets/rscode-logo.png "${APPDIR}/rscode.png"
+          cp assets/rscode-logo.png "${APPDIR}/usr/share/icons/hicolor/512x512/apps/rscode.png"
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/usr/bin/env sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "${HERE}/usr/bin/rscode" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
+          chmod +x /tmp/appimagetool
+
+          OUT_AI="dist/rscode-${VER}-linux-${ARCH}.AppImage"
+          UPD="gh-releases-zsync|${GITHUB_REPOSITORY_OWNER}|rscode|latest|rscode-*-linux-${ARCH}.AppImage.zsync"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${ARCH}" /tmp/appimagetool -u "${UPD}" "${APPDIR}" "${OUT_AI}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-core-${{ matrix.arch }}
+          path: dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: bin-out/rscode
+
+  linux-flatpak:
+    needs: [meta, linux-core]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: fp-stage
+      - name: Build Flatpak bundle
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+
+          chmod +x fp-stage/rscode
+          cp packaging/linux/rscode.desktop fp-stage/rscode.desktop
+          cp assets/rscode-logo.png fp-stage/rscode-logo.png
+          cp packaging/linux/flatpak/io.github.c1ph3r_1337.rscode.yml fp-stage/io.github.c1ph3r_1337.rscode.yml
+
+          mkdir -p dist
+          flatpak-builder --user --force-clean --repo=fp-repo fp-build fp-stage/io.github.c1ph3r_1337.rscode.yml
+          flatpak build-bundle fp-repo "dist/rscode-${VER}-linux-${ARCH}.flatpak" io.github.c1ph3r_1337.rscode
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-flatpak-${{ matrix.arch }}
+          path: dist/*
+
+  linux-snap:
+    needs: [meta, linux-core]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            snap_arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            snap_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: snap-work/stage-snap
+      - name: Build Snap package
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          SNAP_ARCH: ${{ matrix.snap_arch }}
+        run: |
+          sudo snap install snapcraft --classic
+          chmod +x snap-work/stage-snap/rscode
+          cp packaging/linux/rscode.desktop snap-work/stage-snap/rscode.desktop
+          cp assets/rscode-logo.png snap-work/stage-snap/rscode-logo.png
+          cp assets/rscode-logo.png snap-work/rscode-logo.png
+          mkdir -p snap-work/snap dist
+          sed "s/@VERSION@/${VER}/g" packaging/linux/snap/snapcraft.yaml.in > snap-work/snap/snapcraft.yaml
+          (cd snap-work && sudo snapcraft pack --destructive-mode)
+          cp snap-work/*.snap "dist/rscode_${VER}_${SNAP_ARCH}.snap"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-snap-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    needs: [meta, windows-x64, macos, linux-core, linux-flatpak, linux-snap]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.linux-core.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            rscode-linux-x86_64.tar.gz
-            rscode-linux-x86_64
-            SHA256SUMS.txt
+          files: release-assets/*

@@ -59,11 +59,9 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-        base.join("rscode-custom").join("config.json")
+        crate::platform::config_base_dir()
+            .join("rscode-custom")
+            .join("config.json")
     }
 
     pub fn load() -> Self {
@@ -94,8 +92,9 @@ impl AppConfig {
         if !self.color_overrides.is_empty() {
             return;
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = crate::platform::home_dir();
         let candidates = [
+            crate::platform::config_base_dir().join("Code/User/settings.json"),
             home.join(".config/Code/User/settings.json"),
             home.join(".rscode/User/settings.json"),
         ];
@@ -200,7 +199,8 @@ pub fn command_exists(name: &str) -> bool {
         return p.is_file();
     }
     let Some(path_var) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
+    let exe = crate::platform::exe_name(name);
+    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file() || dir.join(&exe).is_file())
 }
 
 pub fn launch_terminal(preferred: Option<&str>, cwd: &Path, command: Option<&str>) -> anyhow::Result<String> {
