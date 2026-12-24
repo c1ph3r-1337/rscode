@@ -38,7 +38,6 @@ enum OverlayMode {
     None,
     CommandPalette,
     QuickOpen,
-    Extensions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,9 +648,16 @@ impl Workbench {
             return;
         }
         let mut sorted: Vec<&TextEditItem> = edits.iter().collect();
-        sorted.sort_by(|a, b| (b.line, b.col).cmp(&(a.line, a.col)));
+        sorted.sort_by_key(|ed| std::cmp::Reverse((ed.line, ed.col)));
         buf.snapshot_undo();
+        let active_uri = buf.path.as_deref().map(crate::lsp::file_uri);
         for ed in sorted {
+            if let Some(ref u) = active_uri
+                && !ed.uri.is_empty()
+                && ed.uri != *u
+            {
+                continue;
+            }
             let sl = ed.line.min(buf.lines.len().saturating_sub(1));
             let el = ed.end_line.min(buf.lines.len().saturating_sub(1));
             let sc = lsp_col_to_byte(&buf.lines[sl], ed.col, enc);
@@ -2547,14 +2553,6 @@ impl Workbench {
                     self.run_palette_command(&cmd.action, cx);
                 }
             }
-            OverlayMode::Extensions => {
-                let exts = self.filtered_extensions();
-                if let Some(ext) = exts.get(self.overlay_index.min(exts.len().saturating_sub(1)))
-                    && let Some(preset) = ext.preset.clone()
-                {
-                    self.apply_theme(&preset);
-                }
-            }
             OverlayMode::None => {}
         }
     }
@@ -2595,6 +2593,18 @@ impl Workbench {
                 self.config.save();
                 self.status_toast = Some(if self.config.inlay_hints { "Inlay Hints: On" } else { "Inlay Hints: Off" }.into());
             }
+            "ra_reload_workspace" => {
+                if let Some(c) = &self.lsp {
+                    c.request_reload_workspace();
+                    self.status_toast = Some("Reloading rust-analyzer workspace…".into());
+                }
+            }
+            "ra_flycheck" => {
+                if let Some(c) = &self.lsp {
+                    c.request_flycheck_run();
+                    self.status_toast = Some("Running cargo check…".into());
+                }
+            }
             "toggle_sticky" => {
                 self.config.sticky_scroll = !self.config.sticky_scroll;
                 self.config.save();
@@ -2631,7 +2641,6 @@ impl Workbench {
         match self.overlay {
             OverlayMode::CommandPalette => self.filtered_commands().len(),
             OverlayMode::QuickOpen => self.filtered_quick_open_items().len(),
-            OverlayMode::Extensions => self.filtered_extensions().len(),
             OverlayMode::None => 0,
         }
     }
@@ -2697,6 +2706,8 @@ impl Workbench {
             ("View: Toggle Sidebar", "toggle_sidebar", vec!["Ctrl", "B"]),
             ("File: Toggle Auto Save", "toggle_auto_save", vec![]),
             ("Editor: Toggle Inlay Hints", "toggle_inlay_hints", vec![]),
+            ("rust-analyzer: Reload Workspace", "ra_reload_workspace", vec![]),
+            ("rust-analyzer: Run Cargo Check (Flycheck)", "ra_flycheck", vec![]),
             ("View: Toggle Sticky Scroll", "toggle_sticky", vec![]),
             ("View: Zoom In", "zoom_in", vec!["Ctrl", "Shift", "="]),
             ("View: Zoom Out", "zoom_out", vec!["Ctrl", "Shift", "-"]),
@@ -2735,14 +2746,6 @@ impl Workbench {
                 .unwrap_or(usize::MAX)
         });
         filtered
-    }
-
-    fn filtered_extensions(&self) -> Vec<&ExtensionInfo> {
-        let q = self.overlay_query.to_lowercase();
-        self.extensions
-            .iter()
-            .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q) || e.publisher.to_lowercase().contains(&q))
-            .collect()
     }
 
     fn token_color(&self, kind: TokenKind) -> Rgba {
@@ -5958,7 +5961,7 @@ impl Workbench {
         };
         let is_toml = self.editor.as_ref().is_some_and(BufferState::is_toml);
         let lsp_badge = if is_toml {
-            let st = match &self.taplo_status {
+            match &self.taplo_status {
                 LspStatus::Idle => match self.taplo_backend_label {
                     Some(_) => "Taplo idle".to_owned(),
                     None => "TOML native".to_owned(),
@@ -5967,8 +5970,7 @@ impl Workbench {
                 LspStatus::Indexing(m) => format!("Taplo: {m}"),
                 LspStatus::Ready => "Taplo ready".to_owned(),
                 LspStatus::Error(e) => format!("Taplo: {e}"),
-            };
-            st
+            }
         } else {
             match &self.lsp_status {
                 LspStatus::Idle => "RA idle".to_owned(),
@@ -6424,7 +6426,6 @@ impl Workbench {
         let placeholder = match self.overlay {
             OverlayMode::CommandPalette => "Type a command…",
             OverlayMode::QuickOpen => "Search files by name (append : to go to line)",
-            OverlayMode::Extensions => "Search extensions…",
             OverlayMode::None => "",
         };
         let caret = |on: bool| -> Div {
@@ -6759,61 +6760,6 @@ impl Workbench {
                             )
                     }));
                 }
-            }
-            OverlayMode::Extensions => {
-                let exts = self.filtered_extensions();
-                let start = self.overlay_scroll.min(exts.len().saturating_sub(max_rows));
-                card = card
-                    .child(
-                        div()
-                            .px(px(self.s(10.0)))
-                            .py(px(self.s(7.0)))
-                            .rounded(px(self.s(6.0)))
-                            .bg(t.sidebar_bg)
-                            .flex()
-                            .justify_between()
-                            .child(div().text_size(px(self.s(12.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("rust-analyzer LSP"))
-                            .child(div().text_size(px(self.s(11.5))).text_color(if find_rust_analyzer().is_some() { t.accent } else { t.diag_error }).child(if find_rust_analyzer().is_some() { self.lsp_status.label() } else { "Not found in PATH".into() })),
-                    )
-                    .children(exts.into_iter().enumerate().skip(start).take(max_rows).map(|(i, ext)| {
-                        let preset = ext.preset.clone();
-                        div()
-                            .id(("ext-row", i))
-                            .px(px(self.s(10.0)))
-                            .py(px(self.s(7.0)))
-                            .rounded(px(self.s(6.0)))
-                            .bg(if ext.active { t.accent_dim } else { rgba(0x00000000) })
-                            .hover(|d| d.bg(t.list_hover))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_size(px(self.s(13.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child(ext.name.clone()))
-                                    .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(format!("{} • v{}", ext.publisher, ext.version))),
-                            )
-                            .when(ext.is_theme && preset.is_some(), |el| {
-                                let name = preset.unwrap();
-                                el.child(
-                                    div()
-                                        .id(("apply-theme", i))
-                                        .cursor_pointer()
-                                        .px(px(self.s(10.0)))
-                                        .py(px(self.s(4.0)))
-                                        .rounded(px(self.s(5.0)))
-                                        .bg(if ext.active { t.accent } else { t.input_bg })
-                                        .text_size(px(self.s(11.0)))
-                                        .text_color(if ext.active { t.editor_bg } else { t.fg })
-                                        .child(if ext.active { "Active" } else { "Apply" })
-                                        .on_click(cx.listener(move |wb, _, _, cx| {
-                                            wb.apply_theme(&name);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                    }));
             }
             OverlayMode::None => {}
         }
@@ -7437,7 +7383,7 @@ fn fuzzy_match_ranges(label: &str, prefix: &str) -> Vec<std::ops::Range<usize>> 
     if let Some(pos) = l_low.find(&p_low) {
         let end = pos + p_low.len();
         if label.is_char_boundary(pos) && label.is_char_boundary(end) {
-            return Vec::from([pos..end]);
+            return std::iter::once(pos..end).collect();
         }
     }
     let mut ranges = Vec::new();

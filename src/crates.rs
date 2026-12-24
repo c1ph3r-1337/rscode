@@ -263,7 +263,8 @@ pub fn fetch_crate_versions_bounded(names: Vec<String>) -> Vec<(String, Option<S
         let len = queue.lock().unwrap_or_else(|e| e.into_inner()).len();
         len.clamp(1, MAX_CONCURRENT_CRATE_CHECKS)
     };
-    let results: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type CrateResultList = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let results: CrateResultList = Arc::new(Mutex::new(Vec::new()));
     let mut handles = Vec::with_capacity(worker_count);
     for _ in 0..worker_count {
         let q = queue.clone();

@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::io::{BufRead, Write};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 pub const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STDERR_LINES: usize = 500;
@@ -18,6 +18,7 @@ pub fn write_lsp_message(writer: &mut impl Write, val: &Value) -> std::io::Resul
     writer.flush()
 }
 
+#[cfg(test)]
 pub fn read_lsp_message(reader: &mut impl BufRead) -> Option<Value> {
     let mut line = String::new();
     let mut body = Vec::new();

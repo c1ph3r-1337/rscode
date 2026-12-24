@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, BufWriter};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::encoding::{PositionEncoding, byte_to_lsp_col, clamp_char_boundary, file_uri, lsp_col_to_byte, uri_to_path};
+use super::encoding::{PositionEncoding, byte_to_lsp_col, file_uri, uri_to_path};
+#[cfg(test)]
+use super::encoding::lsp_col_to_byte;
 use super::rust_analyzer::{default_configuration_for_section, find_rust_analyzer, strip_snippet_placeholders};
-use super::transport::{MAX_LSP_MESSAGE_BYTES, MAX_STDERR_LINES, lock_unpoison, read_lsp_message_reuse, write_lsp_message};
+use super::transport::{MAX_STDERR_LINES, lock_unpoison, read_lsp_message_reuse, write_lsp_message};
+#[cfg(test)]
+use super::transport::MAX_LSP_MESSAGE_BYTES;
 use super::types::{
     CodeActionItem, CompletionItem, Diagnostic, InlayHint, LocationItem, LspEvent, LspStatus,
     MOD_ASYNC, MOD_DEFAULT_LIBRARY, MOD_DEPRECATED, MOD_MUTABLE, MOD_STATIC, MOD_UNSAFE,
@@ -61,6 +65,7 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>>,
     in_flight_slot: Mutex<HashMap<(ReqSlot, String), (i64, u64)>>,
     req_gen: Mutex<u64>,
+    #[allow(dead_code)]
     events_tx: mpsc::Sender<LspEvent>,
     pub events_rx: Mutex<mpsc::Receiver<LspEvent>>,
     version_map: Mutex<HashMap<String, i32>>,
@@ -70,6 +75,7 @@ pub struct LspClient {
     shutdown_done: Arc<Mutex<bool>>,
     pending_after_init: Arc<Mutex<Vec<Value>>>,
     encoding: Arc<Mutex<PositionEncoding>>,
+    #[allow(dead_code)]
     stderr_log: Arc<Mutex<VecDeque<String>>>,
     shut_down: Mutex<bool>,
 }
@@ -172,6 +178,7 @@ impl LspClient {
         *lock_unpoison(&self.encoding)
     }
 
+    #[allow(dead_code)]
     pub fn stderr_lines(&self) -> Vec<String> {
         lock_unpoison(&self.stderr_log).iter().cloned().collect()
     }
@@ -546,6 +553,7 @@ impl LspClient {
         self.record_slot(ReqSlot::CodeAction, uri, id, req_gen);
     }
 
+    #[allow(dead_code)]
     pub fn notify_error(&self, msg: String) {
         let _ = self.events_tx.send(LspEvent::Status(LspStatus::Error(msg)));
     }
@@ -764,7 +772,7 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
             if let Some(data) = result["data"].as_array() {
                 let (mut line, mut col) = (0usize, 0usize);
                 items.reserve(data.len() / 5);
-                for chunk in data.chunks_exact(5) {
+                for chunk in data.as_chunks::<5>().0 {
                     let dl = chunk[0].as_u64().unwrap_or(0) as usize;
                     let ds = chunk[1].as_u64().unwrap_or(0) as usize;
                     let len = chunk[2].as_u64().unwrap_or(0) as usize;
@@ -996,7 +1004,7 @@ pub fn parse_code_actions(result: &Value) -> Vec<CodeActionItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::transport::{read_lsp_message, read_lsp_message_reuse, write_lsp_message};
+    use super::super::transport::{read_lsp_message, write_lsp_message};
 
     #[test]
     fn lsp_message_round_trips_with_content_length_framing() {

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Multi-server LSP coordinator routing files by language ID (`"rust"` -> `rust-analyzer`,
 //! `"toml"` -> `taplo`).
 

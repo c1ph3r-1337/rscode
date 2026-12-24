@@ -10,17 +10,6 @@ pub enum GitState {
     Deleted,
 }
 
-impl GitState {
-    pub fn label(self) -> &'static str {
-        match self {
-            GitState::Modified => "M",
-            GitState::Untracked => "U",
-            GitState::Added => "A",
-            GitState::Deleted => "D",
-        }
-    }
-}
-
 /// Scans `git status --porcelain` relative to `root` without blocking UI.
 pub fn scan_status(root: &Path) -> HashMap<PathBuf, GitState> {
     let mut map = HashMap::new();
@@ -122,29 +111,6 @@ pub fn file_diff_lines(file: &Path) -> HashMap<usize, GitState> {
         return HashMap::new();
     }
     parse_diff_hunks(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Returns recent git commits affecting `file` for the Timeline section.
-pub fn file_timeline(file: &Path) -> Vec<(String, String)> {
-    let Some(parent) = file.parent() else { return Vec::new() };
-    let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["log", "-n", "6", "--pretty=format:%s\t%cr", "--", file.to_string_lossy().as_ref()])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (msg, when) = line.split_once('\t')?;
-            Some((msg.to_owned(), when.to_owned()))
-        })
-        .collect()
 }
 
 #[cfg(test)]

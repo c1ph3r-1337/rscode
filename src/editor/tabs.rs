@@ -1,6 +1,6 @@
 //! Multi-tab open buffer management (`BufferManager`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::buffer::BufferState;
 
@@ -19,10 +19,6 @@ impl BufferManager {
         self.active.and_then(|i| self.tabs.get(i))
     }
 
-    pub fn active_buf_mut(&mut self) -> Option<&mut BufferState> {
-        self.active.and_then(|i| self.tabs.get_mut(i))
-    }
-
     pub fn open_or_focus(&mut self, buf: BufferState) -> usize {
         if let Some(p) = &buf.path
             && let Some(idx) = self.tabs.iter().position(|t| t.path.as_ref() == Some(p))
@@ -34,10 +30,6 @@ impl BufferManager {
         let idx = self.tabs.len() - 1;
         self.active = Some(idx);
         idx
-    }
-
-    pub fn index_of(&self, path: &Path) -> Option<usize> {
-        self.tabs.iter().position(|t| t.path.as_deref() == Some(path))
     }
 
     pub fn close_at(&mut self, idx: usize) -> Option<PathBuf> {
@@ -74,6 +66,7 @@ impl BufferManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn opens_deduplicates_switches_and_closes_tabs() {

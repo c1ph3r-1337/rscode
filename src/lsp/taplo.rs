@@ -4,7 +4,7 @@
 //! to running the locally installed `even-better-toml` extension's bundled `dist/server.js`
 //! under `node --stdio` when available.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaploBackend {
@@ -78,11 +78,6 @@ fn find_bundled_even_better_toml_server() -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
-}
-
-/// Returns true when the given path is a TOML file (`*.toml`).
-pub fn is_toml_path(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml"))
 }
 
 #[cfg(test)]
