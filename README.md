@@ -9,7 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="#features"><b>Features</b></a>
+  <a href="#download"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="#features">Features</a>
   &nbsp;·&nbsp;
   <a href="#native-extensions--themes">Extensions &amp; Themes</a>
   &nbsp;·&nbsp;
@@ -42,6 +44,7 @@ RSCode shows **only** extensions and themes that work natively inside the editor
 
 | Item | Type | Native Capability |
 | --- | --- | --- |
+| `builtin.rust-syntax` | Built-in Extension | Toggleable enhanced native Rust grammar rules (lifetimes, escaped chars, byte/raw strings, `Self`, `ALL_CAPS` constants, `dyn`/`do`/`try`/`yield`) |
 | `rust-lang.rust-analyzer` | Extension | Live LSP (semantic tokens, inlay hints, hover, completions, diagnostics, Go to Definition) |
 | `tamasfe.even-better-toml` | Extension | Live `Cargo.toml` `crates.io` version checking & one-click upgrades |
 | `fill-labs.dependi` | Extension | Live `Cargo.toml` `crates.io` version checking & one-click upgrades |
@@ -68,6 +71,18 @@ Clicking any item in the Extensions sidebar opens a VS Code-style detail view in
 | `F2` | Rename selected Explorer item |
 | `Ctrl+/` | Toggle line comment |
 | `Ctrl+D` | Duplicate line |
+
+## Download
+
+Prebuilt Linux x86_64 binaries are published on [GitHub Releases](https://github.com/c1ph3r-1337/rscode/releases/latest):
+
+```sh
+curl -fsSL https://github.com/c1ph3r-1337/rscode/releases/latest/download/rscode-linux-x86_64.tar.gz -o /tmp/rscode.tar.gz
+tar -xzf /tmp/rscode.tar.gz -C /tmp
+/tmp/rscode-linux-x86_64/install.sh
+```
+
+Or download the standalone `rscode-linux-x86_64` binary directly from the release page and verify it against `SHA256SUMS.txt`.
 
 ## Build & Install
 

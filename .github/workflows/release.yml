@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
+            libvulkan-dev pkg-config cmake
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package release assets
+        run: |
+          STAGE="$(mktemp -d)"
+          PKG="${STAGE}/rscode-linux-x86_64"
+          mkdir -p "${PKG}/assets"
+          cp target/release/rscode "${PKG}/rscode"
+          cp README.md install.sh "${PKG}/"
+          chmod +x "${PKG}/rscode" "${PKG}/install.sh"
+          cp assets/rscode-logo.png "${PKG}/assets/"
+          tar -czf rscode-linux-x86_64.tar.gz -C "${STAGE}" rscode-linux-x86_64
+          cp target/release/rscode rscode-linux-x86_64
+          sha256sum rscode-linux-x86_64.tar.gz rscode-linux-x86_64 > SHA256SUMS.txt
+      - name: Upload GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            rscode-linux-x86_64.tar.gz
+            rscode-linux-x86_64
+            SHA256SUMS.txt

@@ -33,7 +33,7 @@ const RUST_KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "const", "static", "pub", "use", "mod", "struct", "enum", "impl", "trait",
     "where", "if", "else", "match", "for", "while", "loop", "return", "break", "continue", "in",
     "as", "ref", "move", "async", "await", "unsafe", "extern", "type", "true", "false", "self",
-    "Self", "super", "crate",
+    "super", "crate", "dyn", "do", "try", "yield",
 ];
 
 const RUST_PRIMITIVES: &[&str] = &[
@@ -94,6 +94,13 @@ pub fn tokenize_string_fragment(s: &str) -> Vec<Span> {
 
 /// Fast single-line syntax tokenizer tuned for Rust (and works nicely for C/JS/TS/Py/TOML).
 pub fn tokenize_line(line: &str) -> Vec<Span> {
+    tokenize_line_opts(line, true)
+}
+
+/// Configurable single-line tokenizer. When `enhanced` is `true` (built-in `Rust Syntax` extension
+/// enabled), applies full Rust grammar rules: lifetimes (`'a`, `'static`), escaped char literals
+/// (`'\n'`), byte/raw strings (`b"..."`, `r#"..."#`), `Self` as type, `ALL_CAPS` constants, and `#`.
+pub fn tokenize_line_opts(line: &str, enhanced: bool) -> Vec<Span> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -103,8 +110,62 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
             out.push(Span { text: line[i..].to_owned(), kind: TokenKind::Comment });
             break;
         }
-        if b == b'"' || b == b'\'' && (i + 2 < bytes.len() && bytes[i + 2] == b'\'') {
-            let quote = b;
+        // Enhanced: byte strings (`b"..."`, `br#"..."#`) and raw strings (`r"..."`, `r#"..."#`).
+        if enhanced && (b == b'b' || b == b'r') {
+            let mut j = i;
+            let is_byte = bytes[j] == b'b';
+            if is_byte {
+                j += 1;
+            }
+            let is_raw = j < bytes.len() && bytes[j] == b'r';
+            if is_raw {
+                j += 1;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let start = i;
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"' {
+                            let mut h = 0usize;
+                            while h < hashes && j + 1 + h < bytes.len() && bytes[j + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    out.extend(tokenize_string_fragment(&line[start..j]));
+                    i = j;
+                    continue;
+                }
+            } else if is_byte && j < bytes.len() && bytes[j] == b'"' {
+                let start = i;
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    let c = bytes[j];
+                    j += 1;
+                    if c == b'"' {
+                        break;
+                    }
+                }
+                out.extend(tokenize_string_fragment(&line[start..j]));
+                i = j;
+                continue;
+            }
+        }
+        // Double-quoted strings and char literals (with escape support when `enhanced` is enabled).
+        if b == b'"' {
             let start = i;
             i += 1;
             while i < bytes.len() {
@@ -114,15 +175,49 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                 }
                 let c = bytes[i];
                 i += 1;
-                if c == quote {
+                if c == b'"' {
                     break;
                 }
             }
-            if quote == b'"' {
-                out.extend(tokenize_string_fragment(&line[start..i]));
-            } else {
-                out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::String });
+            out.extend(tokenize_string_fragment(&line[start..i]));
+            continue;
+        }
+        if b == b'\'' {
+            if enhanced && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                let start = i;
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\'' && j - start <= 12 {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    out.push(Span { text: line[start..=j].to_owned(), kind: TokenKind::String });
+                    i = j + 1;
+                    continue;
+                }
             }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                out.push(Span { text: line[i..i + 3].to_owned(), kind: TokenKind::String });
+                i += 3;
+                continue;
+            }
+            // Enhanced: lifetimes (`'a`, `'static`, `'_`).
+            if enhanced && i + 1 < bytes.len() && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::Keyword });
+                continue;
+            }
+        }
+        if !enhanced {
+            // Minimal fallback mode when the built-in `Rust Syntax` extension is disabled.
+            let start = i;
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            let kind = if ch == '{' || ch == '}' { TokenKind::Brace } else { TokenKind::Plain };
+            out.push(Span { text: line[start..i].to_owned(), kind });
             continue;
         }
         if b.is_ascii_digit() {
@@ -144,8 +239,13 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                 out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::Macro });
                 continue;
             }
+            let is_all_caps = word.len() >= 2
+                && word.bytes().any(|c| c.is_ascii_uppercase())
+                && word.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
             let kind = if word == "fn" {
                 TokenKind::FnKeyword
+            } else if word == "Self" {
+                TokenKind::Type
             } else if RUST_KEYWORDS.contains(&word) {
                 TokenKind::Keyword
             } else if RUST_PRIMITIVES.contains(&word) {
@@ -154,6 +254,8 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                 TokenKind::Func
             } else if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
                 TokenKind::Type
+            } else if is_all_caps {
+                TokenKind::Number
             } else if word.starts_with(|c: char| c.is_ascii_uppercase()) {
                 TokenKind::Type
             } else {
@@ -167,7 +269,7 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
         i += ch.len_utf8();
         let kind = if ch == '{' || ch == '}' {
             TokenKind::Brace
-        } else if "()[];:,.=<>+-*&|!?".contains(ch) {
+        } else if "()[];:,.=<>+-*&|!?#".contains(ch) {
             TokenKind::Punct
         } else {
             TokenKind::Plain
@@ -363,9 +465,13 @@ fn infer_expr_type(expr: &str) -> Option<&'static str> {
 /// gaps and `unresolvedReference` spans from `rust-analyzer` keep full-line syntactic context
 /// (macros like `println!`, namespaces like `io::`, calls like `foo()`, primitives like `i32`).
 pub fn tokenize_line_char_spans(line: &str) -> Vec<(usize, usize, TokenKind)> {
+    tokenize_line_char_spans_opts(line, true)
+}
+
+pub fn tokenize_line_char_spans_opts(line: &str, enhanced: bool) -> Vec<(usize, usize, TokenKind)> {
     let mut out = Vec::new();
     let mut cpos = 0usize;
-    for tok in tokenize_line(line) {
+    for tok in tokenize_line_opts(line, enhanced) {
         let len = tok.text.chars().count();
         out.push((cpos, cpos + len, tok.kind));
         cpos += len;
@@ -468,5 +574,19 @@ mod tests {
         let ps = tokenize_line_char_spans(prim_line);
         assert_eq!(fallback_kind_for_span(&ps, 0, 3), TokenKind::Keyword);
         assert_eq!(fallback_kind_for_span(&ps, 12, 15), TokenKind::Type);
+    }
+
+    #[test]
+    fn enhanced_rust_syntax_handles_lifetimes_chars_raw_strings_self_and_constants() {
+        let toks = tokenize_line_opts("fn foo<'a>(x: &'static Self) -> char { let _c = '\\n'; let _s = r#\"hi\"#; MAX_VAL }", true);
+        assert!(toks.iter().any(|t| t.text == "'a" && t.kind == TokenKind::Keyword));
+        assert!(toks.iter().any(|t| t.text == "'static" && t.kind == TokenKind::Keyword));
+        assert!(toks.iter().any(|t| t.text == "Self" && t.kind == TokenKind::Type));
+        assert!(toks.iter().any(|t| t.text == "'\\n'" && t.kind == TokenKind::String));
+        assert!(toks.iter().any(|t| t.text == "r#\"hi\"#" && t.kind == TokenKind::String));
+        assert!(toks.iter().any(|t| t.text == "MAX_VAL" && t.kind == TokenKind::Number));
+        // When built-in `Rust Syntax` extension is disabled, keywords fall back to plain text.
+        let minimal = tokenize_line_opts("let x: i32 = 1;", false);
+        assert!(minimal.iter().all(|t| matches!(t.kind, TokenKind::Plain | TokenKind::Brace)));
     }
 }

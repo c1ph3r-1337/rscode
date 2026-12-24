@@ -17,7 +17,7 @@ use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
 use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
-use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line, tokenize_line_char_spans, tokenize_string_fragment};
+use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment};
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -2630,8 +2630,9 @@ impl Workbench {
 
     fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool, bool)> {
         let t = &self.theme;
+        let enhanced_syntax = !self.config.is_extension_disabled("builtin.rust-syntax");
         if sem_spans.is_empty() {
-            return tokenize_line(line)
+            return tokenize_line_opts(line, enhanced_syntax)
                 .into_iter()
                 .map(|tok| {
                     let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
@@ -2640,7 +2641,7 @@ impl Workbench {
                 .collect();
         }
         let chars: Vec<char> = line.chars().collect();
-        let full_fallback = tokenize_line_char_spans(line);
+        let full_fallback = tokenize_line_char_spans_opts(line, enhanced_syntax);
         let emit_fallback_range = |out: &mut Vec<(String, Rgba, bool, bool, bool)>, from: usize, to: usize| {
             for &(fs, fe, kind) in &full_fallback {
                 if fe <= from || fs >= to {
@@ -7001,6 +7002,22 @@ fn format_dir_size(bytes: u64) -> String {
 
 fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
     let mut out = Vec::new();
+    // Built-in toggleable Rust Syntax extension (enhanced native grammar rules in `src/syntax.rs`).
+    out.push(ExtensionInfo {
+        id: "builtin.rust-syntax".into(),
+        name: "Rust Syntax".into(),
+        publisher: "RSCode Built-in".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "Enhanced native Rust grammar rules (lifetimes, escaped chars, byte/raw strings, Self, ALL_CAPS constants, dyn/do/try/yield). Toggle Enable/Disable anytime.".into(),
+        categories: vec!["Programming Languages".into(), "Built-in".into()],
+        icon_path: None,
+        dir: None,
+        repo_url: Some("https://github.com/c1ph3r-1337/rscode".into()),
+        is_theme: false,
+        is_builtin: true,
+        active: false,
+        preset: None,
+    });
     for name in ThemePalette::preset_names() {
         out.push(ExtensionInfo {
             id: format!("theme:{name}"),
