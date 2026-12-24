@@ -4,7 +4,8 @@
 
 <br /><br />
 
-Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean, minimal UI.
+Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean, minimal UI.  
+<sub><b>Built primarily for Rust development</b> (`.rs` &amp; `Cargo.toml` / TOML) — not a general-purpose multi-language IDE.</sub>
 
 <p>
   <a href="https://github.com/c1ph3r-1337/rscode/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/c1ph3r-1337/rscode?style=flat-square&color=f48430&labelColor=141210" /></a>
