@@ -4484,6 +4484,82 @@ impl Workbench {
             .children(completion_card)
     }
 
+    fn render_ext_icon(&self, ext: &ExtensionInfo, raw_sz: f32, raw_rad: f32) -> gpui::AnyElement {
+        let sz = self.s(raw_sz);
+        let rad = self.s(raw_rad);
+        if let Some(ip) = ext.icon_path.clone() {
+            return gpui::img(ip).size(px(sz)).rounded(px(rad)).flex_none().into_any_element();
+        }
+        // Built-in `Rust Syntax`: crisp multi-color `{R}` syntax-token badge matching VS Code's icon style.
+        if ext.id == "builtin.rust-syntax" {
+            let font_sz = self.s(raw_sz * 0.36);
+            return div()
+                .flex_none()
+                .size(px(sz))
+                .rounded(px(rad))
+                .bg(rgba(0x1b2028ff))
+                .border_1()
+                .border_color(rgba(0xf4843044))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(SharedString::from(self.config.font_family.clone()))
+                .text_size(px(font_sz))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(div().text_color(rgba(0x89ddffff)).child("{"))
+                .child(div().text_color(rgba(0xf48430ff)).child("R"))
+                .child(div().text_color(rgba(0xc3e88dff)).child("}"))
+                .into_any_element();
+        }
+        // Built-in Themes: live mini editor-window swatch using each theme's real palette colors.
+        if let Some(preset) = &ext.preset {
+            let p = ThemePalette::from_name(preset, &self.config.color_overrides);
+            let bar_h = self.s((raw_sz * 0.085).max(2.0));
+            let gap = self.s((raw_sz * 0.085).max(2.0));
+            let pad = self.s((raw_sz * 0.14).max(3.0));
+            return div()
+                .flex_none()
+                .size(px(sz))
+                .rounded(px(rad))
+                .overflow_hidden()
+                .bg(p.editor_bg)
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .flex()
+                .child(div().w(px((sz * 0.28).round())).h_full().bg(p.sidebar_bg))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .p(px(pad))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(gap))
+                        .child(div().w(relative(0.85)).h(px(bar_h)).rounded_full().bg(p.syn_number))
+                        .child(div().w(relative(0.65)).h(px(bar_h)).rounded_full().bg(p.syn_func))
+                        .child(div().w(relative(0.92)).h(px(bar_h)).rounded_full().bg(p.syn_string))
+                        .child(div().w(relative(0.5)).h(px(bar_h)).rounded_full().bg(p.accent)),
+                )
+                .into_any_element();
+        }
+        let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
+        let t = &self.theme;
+        div()
+            .flex_none()
+            .size(px(sz))
+            .rounded(px(rad))
+            .bg(t.input_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(self.s(raw_sz * 0.42)))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(if ext.active { t.accent } else { t.fg_muted })
+            .child(monogram)
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let w = self.s(self.config.sidebar_width);
@@ -4716,8 +4792,7 @@ impl Workbench {
                             let is_sel = self.selected_ext_id.as_deref() == Some(ext.id.as_str());
                             let is_disabled = self.config.is_extension_disabled(&ext.id);
                             let upd_ver = updates_snap.get(&ext.id).and_then(|v| v.clone());
-                            let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
-                            let icon_path = ext.icon_path.clone();
+                            let icon_el = self.render_ext_icon(ext, 28.0, 5.0);
                             let subtitle = if is_ra && !is_disabled {
                                 format!("{}  •  {}", ext.version, if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })
                             } else {
@@ -4740,23 +4815,7 @@ impl Workbench {
                                     wb.ext_search_focused = false;
                                     cx.notify();
                                 }))
-                                .map(|el| match icon_path {
-                                    Some(ip) => el.child(gpui::img(ip).size(px(self.s(28.0))).rounded(px(self.s(5.0))).flex_none()),
-                                    None => el.child(
-                                        div()
-                                            .flex_none()
-                                            .size(px(self.s(28.0)))
-                                            .rounded(px(self.s(5.0)))
-                                            .bg(t.input_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(self.s(12.0)))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(if ext.active { t.accent } else { t.fg_muted })
-                                            .child(monogram),
-                                    ),
-                                })
+                                .child(icon_el)
                                 .child(
                                     div()
                                         .flex()
@@ -5168,7 +5227,7 @@ impl Workbench {
             .as_ref()
             .map(|d| format_dir_size(dir_size_bytes(d)))
             .unwrap_or_else(|| "Built-in".into());
-        let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
+        let hero_icon = self.render_ext_icon(&ext, 76.0, 10.0);
         let id_toggle = ext.id.clone();
         let id_check = ext.id.clone();
         let ver_check = ext.version.clone();
@@ -5230,23 +5289,7 @@ impl Workbench {
                             .gap(px(self.s(20.0)))
                             .min_w_0()
                             .flex_1()
-                            .map(|el| match ext.icon_path.clone() {
-                                Some(ip) => el.child(gpui::img(ip).size(px(self.s(76.0))).rounded(px(self.s(10.0))).flex_none()),
-                                None => el.child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(self.s(76.0)))
-                                        .rounded(px(self.s(10.0)))
-                                        .bg(t.input_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(self.s(28.0)))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(t.accent)
-                                        .child(monogram),
-                                ),
-                            })
+                            .child(hero_icon)
                             .child(
                                 div()
                                     .flex()
