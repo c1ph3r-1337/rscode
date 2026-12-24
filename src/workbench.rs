@@ -3311,7 +3311,9 @@ impl Workbench {
         let diag_by_line: HashMap<usize, Vec<&crate::lsp::Diagnostic>> = {
             let mut m: HashMap<usize, Vec<&crate::lsp::Diagnostic>> = HashMap::new();
             for d in &buf.diagnostics {
-                m.entry(d.line).or_default().push(d);
+                if d.line >= start && d.line < end {
+                    m.entry(d.line).or_default().push(d);
+                }
             }
             m
         };
@@ -3319,11 +3321,13 @@ impl Workbench {
             let mut m: HashMap<usize, Vec<&crate::lsp::InlayHint>> = HashMap::new();
             if self.config.inlay_hints {
                 for h in &buf.inlay_hints {
-                    m.entry(h.line).or_default().push(h);
+                    if h.line >= start && h.line < end {
+                        m.entry(h.line).or_default().push(h);
+                    }
                 }
                 // Fill in obvious local `let` hints only for unlinked scratch files (cached on BufferState!).
                 for h in &buf.fallback_hints {
-                    if !m.contains_key(&h.line) {
+                    if h.line >= start && h.line < end && !m.contains_key(&h.line) {
                         m.entry(h.line).or_default().push(h);
                     }
                 }
@@ -3333,7 +3337,9 @@ impl Workbench {
         let sem_by_line: HashMap<usize, Vec<&crate::lsp::SemanticSpan>> = {
             let mut m: HashMap<usize, Vec<&crate::lsp::SemanticSpan>> = HashMap::new();
             for s in &buf.semantic_tokens {
-                m.entry(s.line).or_default().push(s);
+                if s.line >= start && s.line < end {
+                    m.entry(s.line).or_default().push(s);
+                }
             }
             m
         };
