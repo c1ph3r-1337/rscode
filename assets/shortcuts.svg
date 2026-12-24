@@ -1,101 +1,76 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 468" width="900" height="468" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 444" width="900" height="444" role="img" aria-labelledby="title description">
 <title id="title">RSCode Keyboard Shortcuts</title>
 <desc id="description">Keyboard shortcuts for navigation, editing, LSP actions, terminal, and running Rust projects in RSCode.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}
 .heading{font-size:17px;font-weight:600}
 .sub{font-size:12px;fill:#59636e}
-.sec{font-size:11.5px;font-weight:600;fill:#59636e;letter-spacing:0.3px}
-.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;fill:#c25100;font-weight:600}
-.mono-m{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;fill:#59636e}
-.row-title{font-size:12.5px;font-weight:600;fill:#1f2328}
-.row-desc{font-size:11.5px;fill:#59636e}
-.key{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;font-weight:600;fill:#c25100}
-.key-box{fill:#fff4eb;stroke:#f2c9a6;stroke-width:1}
-.tag-a{fill:#d95f02}
-.tag-b{fill:#f28c38}
-.tag-c{fill:#f7b47c}
-.tag-d{fill:#e4c9b2}
-.tag-txt{font-size:10.5px;font-weight:600;fill:#ffffff}
-.tag-txt-d{font-size:10.5px;font-weight:600;fill:#5c3416}
-.track{fill:#f3ebe4}
+.sec{font-size:11px;font-weight:600;fill:#59636e;letter-spacing:0.4px}
+.accent{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;font-weight:600;fill:#c25100}
+.type{font-size:11.5px;fill:#8c6d53}
+.desc{font-size:11.5px;fill:#59636e}
+.item{font-size:12px;fill:#1f2328}
 .note{font-size:11px;fill:#59636e}
 .sep{stroke:#eaeef2;stroke-width:1}
 .div{stroke:#d0d7de;stroke-width:1}
 </style>
-<rect x="0.5" y="0.5" width="899" height="467" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-<path d="M8.5 0.5 H891.5 A8 8 0 0 1 899.5 8.5 V68 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#f6f8fa"/>
-<line class="div" x1="0" y1="68" x2="900" y2="68"/>
-<text class="heading" x="28" y="29">Keyboard Shortcuts</text>
-<text class="sub" x="872" y="29" text-anchor="end">16 core bindings</text>
-<text class="sub" x="28" y="51">Zoom with Ctrl+Shift+= / Ctrl+Shift+- / Ctrl+0 · Toggle Status Bar &amp; Multiple Tabs from Command Palette</text>
-<text class="sec" x="28" y="94">NAVIGATION &amp; SEARCH</text>
+<rect x="0.5" y="0.5" width="899" height="443" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<path d="M8.5 0.5 H891.5 A8 8 0 0 1 899.5 8.5 V66 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#f6f8fa"/>
+<line class="div" x1="0" y1="66" x2="900" y2="66"/>
+<text class="heading" x="28" y="28">Shortcuts</text>
+<text class="sub" x="872" y="28" text-anchor="end">16 core bindings</text>
+<text class="sub" x="28" y="49">Zoom with Ctrl+Shift+= / Ctrl+Shift+- / Ctrl+0</text>
+<text class="sec" x="28" y="94">NAVIGATION</text>
 <text class="sec" x="478" y="94">EDITING, LSP &amp; RUN</text>
 <line class="div" x1="28" y1="103" x2="424" y2="103"/>
 <line class="div" x1="478" y1="103" x2="872" y2="103"/>
-<line stroke="#d8dee4" stroke-width="1" x1="450" y1="88" x2="450" y2="416"/>
-<rect class="key-box" x="28" y="114" width="104.4" height="21" rx="4"/>
-<text class="key" x="80.2" y="128" text-anchor="middle">Ctrl+Shift+P</text>
-<text class="row-desc" x="146" y="128">Command Palette (or Ctrl+P → &gt;)</text>
-<line class="sep" x1="28" y1="144" x2="422" y2="144"/>
-<rect class="key-box" x="28" y="151" width="61.2" height="21" rx="4"/>
-<text class="key" x="58.6" y="165" text-anchor="middle">Ctrl+P</text>
-<text class="row-desc" x="146" y="165">Quick Open (:line jump, &gt; commands)</text>
-<line class="sep" x1="28" y1="181" x2="422" y2="181"/>
-<rect class="key-box" x="28" y="188" width="104.4" height="21" rx="4"/>
-<text class="key" x="80.2" y="202" text-anchor="middle">Ctrl+Shift+X</text>
-<text class="row-desc" x="146" y="202">Extensions &amp; Themes sidebar</text>
-<line class="sep" x1="28" y1="218" x2="422" y2="218"/>
-<rect class="key-box" x="28" y="225" width="104.4" height="21" rx="4"/>
-<text class="key" x="80.2" y="239" text-anchor="middle">Ctrl+Shift+E</text>
-<text class="row-desc" x="146" y="239">Explorer sidebar</text>
-<line class="sep" x1="28" y1="255" x2="422" y2="255"/>
-<rect class="key-box" x="28" y="262" width="61.2" height="21" rx="4"/>
-<text class="key" x="58.6" y="276" text-anchor="middle">Ctrl+B</text>
-<text class="row-desc" x="146" y="276">Toggle sidebar</text>
-<line class="sep" x1="28" y1="292" x2="422" y2="292"/>
-<rect class="key-box" x="28" y="299" width="61.2" height="21" rx="4"/>
-<text class="key" x="58.6" y="313" text-anchor="middle">Ctrl+F</text>
-<text class="row-desc" x="146" y="313">Find in file (F3 / Shift+F3 cycle)</text>
-<line class="sep" x1="28" y1="329" x2="422" y2="329"/>
-<rect class="key-box" x="28" y="336" width="61.2" height="21" rx="4"/>
-<text class="key" x="58.6" y="350" text-anchor="middle">Ctrl+.</text>
-<text class="row-desc" x="146" y="350">Code Actions popup (quick fixes)</text>
-<line class="sep" x1="28" y1="366" x2="422" y2="366"/>
-<rect class="key-box" x="28" y="373" width="56.0" height="21" rx="4"/>
-<text class="key" x="56.0" y="387" text-anchor="middle">F12</text>
-<text class="row-desc" x="146" y="387">Go to Definition</text>
-<rect class="key-box" x="478" y="114" width="82.8" height="21" rx="4"/>
-<text class="key" x="519.4" y="128" text-anchor="middle">Shift+F12</text>
-<text class="row-desc" x="596" y="128">Find References panel</text>
-<line class="sep" x1="478" y1="144" x2="872" y2="144"/>
-<rect class="key-box" x="478" y="151" width="97.2" height="21" rx="4"/>
-<text class="key" x="526.6" y="165" text-anchor="middle">Shift+Alt+F</text>
-<text class="row-desc" x="596" y="165">Format document (rustfmt / Taplo)</text>
-<line class="sep" x1="478" y1="181" x2="872" y2="181"/>
-<rect class="key-box" x="478" y="188" width="61.2" height="21" rx="4"/>
-<text class="key" x="508.6" y="202" text-anchor="middle">Ctrl+`</text>
-<text class="row-desc" x="596" y="202">Toggle terminal &amp; bottom panel</text>
-<line class="sep" x1="478" y1="218" x2="872" y2="218"/>
-<rect class="key-box" x="478" y="225" width="56.0" height="21" rx="4"/>
-<text class="key" x="506.0" y="239" text-anchor="middle">F5</text>
-<text class="row-desc" x="596" y="239">Run active Rust file / Cargo target</text>
-<line class="sep" x1="478" y1="255" x2="872" y2="255"/>
-<rect class="key-box" x="478" y="262" width="61.2" height="21" rx="4"/>
-<text class="key" x="508.6" y="276" text-anchor="middle">Ctrl+S</text>
-<text class="row-desc" x="596" y="276">Save (Auto Save on by default)</text>
-<line class="sep" x1="478" y1="292" x2="872" y2="292"/>
-<rect class="key-box" x="478" y="299" width="90.0" height="21" rx="4"/>
-<text class="key" x="523.0" y="313" text-anchor="middle">Ctrl+Z / Y</text>
-<text class="row-desc" x="596" y="313">Undo / Redo (also Ctrl+Shift+Z)</text>
-<line class="sep" x1="478" y1="329" x2="872" y2="329"/>
-<rect class="key-box" x="478" y="336" width="90.0" height="21" rx="4"/>
-<text class="key" x="523.0" y="350" text-anchor="middle">Ctrl+/ · D</text>
-<text class="row-desc" x="596" y="350">Toggle comment · Duplicate line</text>
-<line class="sep" x1="478" y1="366" x2="872" y2="366"/>
-<rect class="key-box" x="478" y="373" width="56.0" height="21" rx="4"/>
-<text class="key" x="506.0" y="387" text-anchor="middle">F2</text>
-<text class="row-desc" x="596" y="387">Rename selected Explorer item</text>
-<line stroke="#d8dee4" stroke-width="1" x1="0" y1="430" x2="900" y2="430"/>
-<text class="note" x="28" y="453">Command Palette also exposes rust-analyzer: Reload Workspace, Run Cargo Check (Flycheck), Sticky Scroll, and Inlay Hints.</text>
+<line stroke="#e5e9ee" stroke-width="1" x1="450" y1="90" x2="450" y2="394"/>
+<text class="accent" x="28" y="128">Ctrl+Shift+P</text>
+<text class="desc" x="140" y="128">Command Palette (or Ctrl+P → &gt;)</text>
+<line class="sep" x1="28" y1="142" x2="422" y2="142"/>
+<text class="accent" x="28" y="163">Ctrl+P</text>
+<text class="desc" x="140" y="163">Quick Open (:line jump, &gt; commands)</text>
+<line class="sep" x1="28" y1="177" x2="422" y2="177"/>
+<text class="accent" x="28" y="198">Ctrl+Shift+X</text>
+<text class="desc" x="140" y="198">Extensions &amp; Themes sidebar</text>
+<line class="sep" x1="28" y1="212" x2="422" y2="212"/>
+<text class="accent" x="28" y="233">Ctrl+Shift+E</text>
+<text class="desc" x="140" y="233">Explorer sidebar</text>
+<line class="sep" x1="28" y1="247" x2="422" y2="247"/>
+<text class="accent" x="28" y="268">Ctrl+B</text>
+<text class="desc" x="140" y="268">Toggle sidebar</text>
+<line class="sep" x1="28" y1="282" x2="422" y2="282"/>
+<text class="accent" x="28" y="303">Ctrl+F</text>
+<text class="desc" x="140" y="303">Find in file (F3 / Shift+F3 cycle)</text>
+<line class="sep" x1="28" y1="317" x2="422" y2="317"/>
+<text class="accent" x="28" y="338">Ctrl+.</text>
+<text class="desc" x="140" y="338">Code Actions popup</text>
+<line class="sep" x1="28" y1="352" x2="422" y2="352"/>
+<text class="accent" x="28" y="373">F12</text>
+<text class="desc" x="140" y="373">Go to Definition</text>
+<text class="accent" x="478" y="128">Shift+F12</text>
+<text class="desc" x="590" y="128">Find References panel</text>
+<line class="sep" x1="478" y1="142" x2="872" y2="142"/>
+<text class="accent" x="478" y="163">Shift+Alt+F</text>
+<text class="desc" x="590" y="163">Format document (rustfmt / Taplo)</text>
+<line class="sep" x1="478" y1="177" x2="872" y2="177"/>
+<text class="accent" x="478" y="198">Ctrl+`</text>
+<text class="desc" x="590" y="198">Toggle terminal &amp; bottom panel</text>
+<line class="sep" x1="478" y1="212" x2="872" y2="212"/>
+<text class="accent" x="478" y="233">F5</text>
+<text class="desc" x="590" y="233">Run active Rust file / Cargo target</text>
+<line class="sep" x1="478" y1="247" x2="872" y2="247"/>
+<text class="accent" x="478" y="268">Ctrl+S</text>
+<text class="desc" x="590" y="268">Save (Auto Save on by default)</text>
+<line class="sep" x1="478" y1="282" x2="872" y2="282"/>
+<text class="accent" x="478" y="303">Ctrl+Z / Y</text>
+<text class="desc" x="590" y="303">Undo / Redo (also Ctrl+Shift+Z)</text>
+<line class="sep" x1="478" y1="317" x2="872" y2="317"/>
+<text class="accent" x="478" y="338">Ctrl+/ · D</text>
+<text class="desc" x="590" y="338">Toggle comment · Duplicate line</text>
+<line class="sep" x1="478" y1="352" x2="872" y2="352"/>
+<text class="accent" x="478" y="373">F2</text>
+<text class="desc" x="590" y="373">Rename selected Explorer item</text>
+<line stroke="#d8dee4" stroke-width="1" x1="0" y1="408" x2="900" y2="408"/>
+<text class="note" x="28" y="430">Command Palette also includes Toggle Status Bar, Toggle Multiple Tabs, Reload Workspace, and Run Cargo Check.</text>
 </svg>

@@ -1,91 +1,68 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 488" width="900" height="488" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 464" width="900" height="464" role="img" aria-labelledby="title description">
 <title id="title">RSCode Native Extensions &amp; Themes</title>
 <desc id="description">Five native extensions and nine built-in themes supported in RSCode without a Node/Electron extension host.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}
 .heading{font-size:17px;font-weight:600}
 .sub{font-size:12px;fill:#59636e}
-.sec{font-size:11.5px;font-weight:600;fill:#59636e;letter-spacing:0.3px}
-.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;fill:#c25100;font-weight:600}
-.mono-m{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;fill:#59636e}
-.row-title{font-size:12.5px;font-weight:600;fill:#1f2328}
-.row-desc{font-size:11.5px;fill:#59636e}
-.key{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;font-weight:600;fill:#c25100}
-.key-box{fill:#fff4eb;stroke:#f2c9a6;stroke-width:1}
-.tag-a{fill:#d95f02}
-.tag-b{fill:#f28c38}
-.tag-c{fill:#f7b47c}
-.tag-d{fill:#e4c9b2}
-.tag-txt{font-size:10.5px;font-weight:600;fill:#ffffff}
-.tag-txt-d{font-size:10.5px;font-weight:600;fill:#5c3416}
-.track{fill:#f3ebe4}
+.sec{font-size:11px;font-weight:600;fill:#59636e;letter-spacing:0.4px}
+.accent{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;font-weight:600;fill:#c25100}
+.type{font-size:11.5px;fill:#8c6d53}
+.desc{font-size:11.5px;fill:#59636e}
+.item{font-size:12px;fill:#1f2328}
 .note{font-size:11px;fill:#59636e}
 .sep{stroke:#eaeef2;stroke-width:1}
 .div{stroke:#d0d7de;stroke-width:1}
 </style>
-<rect x="0.5" y="0.5" width="899" height="487" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-<path d="M8.5 0.5 H891.5 A8 8 0 0 1 899.5 8.5 V68 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#f6f8fa"/>
-<line class="div" x1="0" y1="68" x2="900" y2="68"/>
-<text class="heading" x="28" y="29">Native Extensions &amp; Built-in Themes</text>
-<text class="sub" x="872" y="29" text-anchor="end">no Electron host</text>
-<text class="sub" x="28" y="51">Only extensions with real native support are listed · detail pane supports Enable/Disable, Update, Uninstall</text>
-<text class="sec" x="28" y="94">NATIVE EXTENSIONS</text>
-<text class="sec" x="252" y="94">TYPE</text>
-<text class="sec" x="344" y="94">CAPABILITY</text>
+<rect x="0.5" y="0.5" width="899" height="463" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<path d="M8.5 0.5 H891.5 A8 8 0 0 1 899.5 8.5 V66 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#f6f8fa"/>
+<line class="div" x1="0" y1="66" x2="900" y2="66"/>
+<text class="heading" x="28" y="28">Extensions &amp; Themes</text>
+<text class="sub" x="872" y="28" text-anchor="end">no Electron host</text>
+<text class="sub" x="28" y="49">Only extensions with real native support are listed</text>
+<text class="sec" x="28" y="94">EXTENSION</text>
+<text class="sec" x="250" y="94">TYPE</text>
+<text class="sec" x="342" y="94">CAPABILITY</text>
 <line class="div" x1="28" y1="103" x2="872" y2="103"/>
-<text class="mono" x="28" y="126">builtin.rust-syntax</text>
-<rect class="tag-a" x="252" y="114" width="72" height="17" rx="4"/>
-<text class="tag-txt" x="288" y="126" text-anchor="middle">Built-in</text>
-<text class="row-desc" x="344" y="126">Toggleable enhanced Rust grammar: lifetimes, escapes, byte/raw strings, Self, ALL_CAPS constants.</text>
+<text class="accent" x="28" y="128">builtin.rust-syntax</text>
+<text class="type" x="250" y="128">Built-in</text>
+<text class="desc" x="342" y="128">Enhanced Rust grammar — lifetimes, escapes, byte/raw strings, Self, constants</text>
 <line class="sep" x1="28" y1="142" x2="872" y2="142"/>
-<text class="mono" x="28" y="166">rust-lang.rust-analyzer</text>
-<rect class="tag-b" x="252" y="154" width="72" height="17" rx="4"/>
-<text class="tag-txt" x="288" y="166" text-anchor="middle">Extension</text>
-<text class="row-desc" x="344" y="166">Full LSP: semantic tokens, inlay hints, hover, completions, diagnostics, code actions, refs, format.</text>
-<line class="sep" x1="28" y1="182" x2="872" y2="182"/>
-<text class="mono" x="28" y="206">tamasfe.even-better-toml</text>
-<rect class="tag-b" x="252" y="194" width="72" height="17" rx="4"/>
-<text class="tag-txt" x="288" y="206" text-anchor="middle">Extension</text>
-<text class="row-desc" x="344" y="206">Native TOML 1.0 tokenizer + Taplo LSP (taplo lsp stdio or local Node server.js --stdio fallback).</text>
-<line class="sep" x1="28" y1="222" x2="872" y2="222"/>
-<text class="mono" x="28" y="246">fill-labs.dependi</text>
-<rect class="tag-c" x="252" y="234" width="72" height="17" rx="4"/>
-<text class="tag-txt-d" x="288" y="246" text-anchor="middle">Extension</text>
-<text class="row-desc" x="344" y="246">Built-in src/crates.rs live Cargo.toml crates.io version checker &amp; one-click upgrades.</text>
-<line class="sep" x1="28" y1="262" x2="872" y2="262"/>
-<text class="mono" x="28" y="286">pkief.material-icon-theme</text>
-<rect class="tag-d" x="252" y="274" width="72" height="17" rx="4"/>
-<text class="tag-txt-d" x="288" y="286" text-anchor="middle">Extension</text>
-<text class="row-desc" x="344" y="286">File and folder SVG icons across Explorer, titlebar, and Quick Open.</text>
-<text class="sec" x="28" y="336">9 BUILT-IN THEMES</text>
-<line class="div" x1="28" y1="345" x2="872" y2="345"/>
-<rect x="28" y="355" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="37" y="362" width="10" height="10" rx="2.5" fill="#f48430"/>
-<text class="row-title" x="55" y="371" style="font-size:12px;font-weight:500">Default</text>
-<rect x="314" y="355" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="323" y="362" width="10" height="10" rx="2.5" fill="#89ddff"/>
-<text class="row-title" x="341" y="371" style="font-size:12px;font-weight:500">Material Ocean Green</text>
-<rect x="600" y="355" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="609" y="362" width="10" height="10" rx="2.5" fill="#82aaff"/>
-<text class="row-title" x="627" y="371" style="font-size:12px;font-weight:500">Material Theme Ocean</text>
-<rect x="28" y="385" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="37" y="392" width="10" height="10" rx="2.5" fill="#7aa2f7"/>
-<text class="row-title" x="55" y="401" style="font-size:12px;font-weight:500">Tokyo Night</text>
-<rect x="314" y="385" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="323" y="392" width="10" height="10" rx="2.5" fill="#cba6f7"/>
-<text class="row-title" x="341" y="401" style="font-size:12px;font-weight:500">Catppuccin Mocha</text>
-<rect x="600" y="385" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="609" y="392" width="10" height="10" rx="2.5" fill="#88c0d0"/>
-<text class="row-title" x="627" y="401" style="font-size:12px;font-weight:500">Nord</text>
-<rect x="28" y="415" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="37" y="422" width="10" height="10" rx="2.5" fill="#ebbcba"/>
-<text class="row-title" x="55" y="431" style="font-size:12px;font-weight:500">Rose Pine</text>
-<rect x="314" y="415" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="323" y="422" width="10" height="10" rx="2.5" fill="#fe8019"/>
-<text class="row-title" x="341" y="431" style="font-size:12px;font-weight:500">Gruvbox Dark</text>
-<rect x="600" y="415" width="268" height="24" rx="4" fill="#faf7f4" stroke="#eadfd6" stroke-width="1"/>
-<rect x="609" y="422" width="10" height="10" rx="2.5" fill="#61afef"/>
-<text class="row-title" x="627" y="431" style="font-size:12px;font-weight:500">One Dark Pro</text>
-<line stroke="#d8dee4" stroke-width="1" x1="0" y1="450" x2="900" y2="450"/>
-<text class="note" x="28" y="473">Open VSX pre-release builds are filtered out automatically to prevent phantom update badges.</text>
+<text class="accent" x="28" y="163">rust-lang.rust-analyzer</text>
+<text class="type" x="250" y="163">Extension</text>
+<text class="desc" x="342" y="163">Full LSP — semantic tokens, inlay hints, hover, completions, diagnostics, format</text>
+<line class="sep" x1="28" y1="177" x2="872" y2="177"/>
+<text class="accent" x="28" y="198">tamasfe.even-better-toml</text>
+<text class="type" x="250" y="198">Extension</text>
+<text class="desc" x="342" y="198">TOML 1.0 tokenizer + Taplo LSP (taplo lsp stdio or local Node server fallback)</text>
+<line class="sep" x1="28" y1="212" x2="872" y2="212"/>
+<text class="accent" x="28" y="233">fill-labs.dependi</text>
+<text class="type" x="250" y="233">Extension</text>
+<text class="desc" x="342" y="233">Live Cargo.toml crates.io version checker &amp; one-click upgrades</text>
+<line class="sep" x1="28" y1="247" x2="872" y2="247"/>
+<text class="accent" x="28" y="268">pkief.material-icon-theme</text>
+<text class="type" x="250" y="268">Extension</text>
+<text class="desc" x="342" y="268">File and folder SVG icons across Explorer, titlebar, and Quick Open</text>
+<text class="sec" x="28" y="317">BUILT-IN THEMES (9)</text>
+<line class="div" x1="28" y1="326" x2="872" y2="326"/>
+<circle cx="32" cy="345" r="3.5" fill="#d95f02"/>
+<text class="item" x="44" y="349">Default</text>
+<circle cx="322" cy="345" r="3.5" fill="#f28c38"/>
+<text class="item" x="334" y="349">Material Ocean Green</text>
+<circle cx="612" cy="345" r="3.5" fill="#f28c38"/>
+<text class="item" x="624" y="349">Material Theme Ocean</text>
+<circle cx="32" cy="371" r="3.5" fill="#f7b47c"/>
+<text class="item" x="44" y="375">Tokyo Night</text>
+<circle cx="322" cy="371" r="3.5" fill="#f7b47c"/>
+<text class="item" x="334" y="375">Catppuccin Mocha</text>
+<circle cx="612" cy="371" r="3.5" fill="#f7b47c"/>
+<text class="item" x="624" y="375">Nord</text>
+<circle cx="32" cy="397" r="3.5" fill="#e4c9b2"/>
+<text class="item" x="44" y="401">Rose Pine</text>
+<circle cx="322" cy="397" r="3.5" fill="#e4c9b2"/>
+<text class="item" x="334" y="401">Gruvbox Dark</text>
+<circle cx="612" cy="397" r="3.5" fill="#e4c9b2"/>
+<text class="item" x="624" y="401">One Dark Pro</text>
+<line stroke="#d8dee4" stroke-width="1" x1="0" y1="428" x2="900" y2="428"/>
+<text class="note" x="28" y="450">Detail pane supports Enable/Disable, Update (pre-release Open VSX builds filtered), Uninstall, and README.</text>
 </svg>
