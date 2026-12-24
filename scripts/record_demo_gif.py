@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Record a full-workspace-1 demo GIF of rscode for README.md.
+"""Record a REAL smooth animated full-workspace-1 demo GIF of rscode for README.md.
 
-- Starts with `multi_tab = false` and `status_bar_visible = false`.
-- Launches rscode cleanly on workspace 1 (first showing the start screen, then
-  opening an isolated /tmp/rscode_demo_proj with auto_save disabled).
-- Captures the entire workspace 1 monitor (floating rscode + wallpaper + bar).
-- Restores ~/.config/rscode-custom/config.json and original workspace on exit.
+Uses continuous `grim -t ppm` streaming (~15 FPS) piped straight into `ffmpeg`
+so Hyprland opening animations, live Rust typing, cursor blinks, popups,
+tab toggles, Finder match cycling, and theme switches are all smoothly animated.
+
+Usage:
+    ./scripts/record_demo_gif.py               # writes assets/rscode-demo.gif
+    ./scripts/record_demo_gif.py --keep-mp4    # also keeps /tmp/rscode_demo.mp4
+    ./scripts/record_demo_gif.py --fps 12 --width 900
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-OUT_GIF = REPO_ROOT / "assets" / "rscode-demo.gif"
-WORK_DIR = Path("/tmp/rscode_ws1_demo_frames")
+DEFAULT_OUT_GIF = REPO_ROOT / "assets" / "rscode-demo.gif"
+TEMP_MP4 = Path("/tmp/rscode_demo.mp4")
+TEMP_PALETTE = Path("/tmp/rscode_demo_palette.png")
 DEMO_DIR = Path("/tmp/rscode_demo_proj")
 CONFIG_PATH = Path.home() / ".config" / "rscode-custom" / "config.json"
-RSCode_BIN = Path.home() / ".local" / "bin" / "rscode"
+RSCODE_BIN = Path.home() / ".local" / "bin" / "rscode"
 TARGET_WS = 1
 
 
@@ -56,12 +62,12 @@ def workspace_monitor_geom(ws_id: int) -> str:
 
 def focus_ws(ws_id: int) -> None:
     run(["hyprctl", "eval", f"hl.dispatch(hl.dsp.focus({{ workspace = {ws_id} }}))"])
-    time.sleep(0.4)
+    time.sleep(0.35)
 
 
 def release_mods() -> None:
     run(["wtype", "-m", "ctrl", "-m", "shift", "-m", "alt", "-m", "logo"])
-    time.sleep(0.08)
+    time.sleep(0.05)
 
 
 def close_proc(proc: subprocess.Popen | None) -> None:
@@ -79,7 +85,7 @@ def wait_for_rscode(pid: int, timeout_s: float = 8.0) -> None:
         w = active_window()
         if w.get("class") == "rscode" and w.get("pid") == pid:
             return
-        time.sleep(0.2)
+        time.sleep(0.1)
     raise RuntimeError(f"Timed out waiting for rscode pid={pid} to focus on workspace {TARGET_WS}")
 
 
@@ -94,35 +100,126 @@ def assert_focused(pid: int) -> None:
 def ctrl_key(key_name: str, pid: int) -> None:
     assert_focused(pid)
     run(["wtype", "-M", "ctrl", key_name, "-m", "ctrl"])
-    time.sleep(0.45)
+    time.sleep(0.32)
     release_mods()
 
 
-def press(key_name: str, pid: int) -> None:
+def press(key_name: str, pid: int, wait_s: float = 0.16) -> None:
     assert_focused(pid)
     run(["wtype", "-k", key_name])
+    time.sleep(wait_s)
+
+
+def type_human(text: str, pid: int, delay_ms: int = 55) -> None:
+    """Type visibly at human speed so every character appears in the video."""
+    assert_focused(pid)
+    run(["wtype", "-d", str(delay_ms), text])
     time.sleep(0.22)
 
 
-def type_text(text: str, pid: int) -> None:
-    assert_focused(pid)
-    run(["wtype", "-d", "22", text])
-    time.sleep(0.30)
-
-
-def palette_cmd(query: str, pid: int) -> None:
-    """Use Quick Open (`Ctrl+P`) + `>` to avoid global Ctrl+Shift compositor binds."""
+def palette_cmd(query: str, pid: int, delay_ms: int = 42, hold_after: float = 0.55) -> None:
+    """Open Command Palette via `Ctrl+P` + `>` (avoids global Ctrl+Shift compositor binds)."""
     ctrl_key("p", pid)
-    type_text(f">{query}", pid)
+    type_human(f">{query}", pid, delay_ms=delay_ms)
+    time.sleep(0.22)
+    press("Return", pid, wait_s=hold_after)
+
+
+def quick_open(query: str, pid: int, delay_ms: int = 50) -> None:
+    ctrl_key("p", pid)
+    if query:
+        type_human(query, pid, delay_ms=delay_ms)
     time.sleep(0.25)
-    press("Return", pid)
-    time.sleep(0.6)
 
 
-def quick_open(query: str, pid: int) -> None:
-    ctrl_key("p", pid)
-    type_text(query, pid)
-    time.sleep(0.3)
+class ContinuousRecorder:
+    """Captures raw PPM frames via `grim` at target FPS straight into an ffmpeg pipe."""
+
+    def __init__(self, geom: str, fps: int, out_mp4: Path) -> None:
+        self.geom = geom
+        self.fps = fps
+        self.out_mp4 = out_mp4
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.frames = 0
+        self.error: Exception | None = None
+        self._ffmpeg: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        self._ffmpeg = subprocess.Popen(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "image2pipe", "-vcodec", "ppm", "-framerate", str(self.fps), "-i", "-",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+                str(self.out_mp4),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        assert self._ffmpeg is not None and self._ffmpeg.stdin is not None
+        interval = 1.0 / self.fps
+        next_t = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                r = subprocess.run(
+                    ["grim", "-t", "ppm", "-g", self.geom, "-"],
+                    check=True,
+                    capture_output=True,
+                )
+                self._ffmpeg.stdin.write(r.stdout)
+                self.frames += 1
+                next_t += interval
+                sleep_s = next_t - time.monotonic()
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                else:
+                    next_t = time.monotonic()
+        except Exception as exc:
+            self.error = exc
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        if self._ffmpeg is not None:
+            if self._ffmpeg.stdin is not None:
+                try:
+                    self._ffmpeg.stdin.close()
+                except Exception:
+                    pass
+            stderr = b""
+            if self._ffmpeg.stderr is not None:
+                stderr = self._ffmpeg.stderr.read()
+            rc = self._ffmpeg.wait(timeout=30)
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg capture failed (rc={rc}): {stderr.decode(errors='replace')}")
+        if self.error is not None:
+            raise RuntimeError(f"recorder loop failed: {self.error}")
+
+
+def mp4_to_gif(mp4: Path, out_gif: Path, gif_fps: int, width: int) -> None:
+    vf = f"fps={gif_fps},scale={width}:-1:flags=lanczos"
+    r1 = run([
+        "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp4),
+        "-vf", f"{vf},palettegen=max_colors=128:stats_mode=diff",
+        str(TEMP_PALETTE),
+    ])
+    if r1.returncode != 0:
+        raise RuntimeError(f"ffmpeg palettegen failed:\n{r1.stderr}")
+
+    r2 = run([
+        "ffmpeg", "-y", "-loglevel", "error", "-i", str(mp4), "-i", str(TEMP_PALETTE),
+        "-lavfi", f"{vf} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3",
+        "-loop", "0",
+        str(out_gif),
+    ])
+    if r2.returncode != 0:
+        raise RuntimeError(f"ffmpeg paletteuse failed:\n{r2.stderr}")
 
 
 def setup_demo_project() -> None:
@@ -186,68 +283,28 @@ mod tests {
     )
 
 
-def encode_gif(frames: list[tuple[Path, float]], out_gif: Path) -> None:
-    manifest = WORK_DIR / "frames.txt"
-    with manifest.open("w") as f:
-        for p, d in frames:
-            f.write(f"file '{p}'\n")
-            f.write(f"duration {d}\n")
-        f.write(f"file '{frames[-1][0]}'\n")
-
-    palette = WORK_DIR / "palette.png"
-    vf = "fps=4,scale=1080:-1:flags=lanczos"
-    r1 = run(
-        [
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(manifest),
-            "-vf", f"{vf},palettegen=max_colors=128:stats_mode=diff",
-            str(palette),
-        ]
-    )
-    if r1.returncode != 0:
-        raise RuntimeError(f"ffmpeg palettegen failed:\n{r1.stderr}")
-
-    r2 = run(
-        [
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(manifest),
-            "-i", str(palette),
-            "-lavfi", f"{vf} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3",
-            "-loop", "0",
-            str(out_gif),
-        ]
-    )
-    if r2.returncode != 0:
-        raise RuntimeError(f"ffmpeg paletteuse failed:\n{r2.stderr}")
-
-
 def main() -> int:
-    if not RSCode_BIN.is_file():
-        print(f"ERROR: rscode binary not found at {RSCode_BIN}", file=sys.stderr)
+    parser = argparse.ArgumentParser(description="Record smooth full-WS1 animated GIF of rscode")
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT_GIF)
+    parser.add_argument("--capture-fps", type=int, default=15, help="grim capture rate (default 15)")
+    parser.add_argument("--gif-fps", type=int, default=12, help="output GIF fps (default 12)")
+    parser.add_argument("--width", type=int, default=860, help="output GIF width in px (default 860)")
+    parser.add_argument("--keep-mp4", action="store_true", help="keep /tmp/rscode_demo.mp4")
+    args = parser.parse_args()
+
+    if not RSCODE_BIN.is_file():
+        print(f"ERROR: rscode binary not found at {RSCODE_BIN}", file=sys.stderr)
         return 1
     for tool in ("hyprctl", "grim", "wtype", "ffmpeg"):
         if shutil.which(tool) is None:
             print(f"ERROR: required tool not found: {tool}", file=sys.stderr)
             return 1
 
-    if WORK_DIR.exists():
-        shutil.rmtree(WORK_DIR)
-    WORK_DIR.mkdir(parents=True)
     setup_demo_project()
-
     orig_config_bytes = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else None
     orig_ws = active_window().get("workspace", {}).get("id", 3)
     proc: subprocess.Popen | None = None
-    frames: list[tuple[Path, float]] = []
-
-    def snap(name: str, hold_s: float, pid: int, wait_s: float = 0.5) -> None:
-        time.sleep(wait_s)
-        assert_focused(pid)
-        geom = workspace_monitor_geom(TARGET_WS)
-        out = WORK_DIR / f"{len(frames):02d}_{name}.png"
-        r = run(["grim", "-g", geom, str(out)])
-        if r.returncode != 0 or not out.exists():
-            raise RuntimeError(f"grim failed: {r.stderr}")
-        frames.append((out, hold_s))
-        print(f"[SNAP] {out.name} ({geom}) hold={hold_s:.1f}s", flush=True)
+    recorder: ContinuousRecorder | None = None
 
     try:
         # Start with BOTH multiple tabs and status bar OFF (and auto_save OFF for safety).
@@ -261,96 +318,107 @@ def main() -> int:
 
         focus_ws(TARGET_WS)
         ws_geom = workspace_monitor_geom(TARGET_WS)
-        print(f"Recording full workspace {TARGET_WS} ({ws_geom})...", flush=True)
+        print(f"Recording LIVE full workspace {TARGET_WS} ({ws_geom}) @ {args.capture_fps} FPS...", flush=True)
 
-        # 1. Open rscode fresh on workspace 1 (Start Screen / Greeter)
+        recorder = ContinuousRecorder(ws_geom, args.capture_fps, TEMP_MP4)
+        recorder.start()
+        time.sleep(0.35)
+
+        # 1. Open rscode fresh on workspace 1 (captures real Hyprland popin animation + greeter!)
         proc = subprocess.Popen(
-            [str(RSCode_BIN)],
+            [str(RSCODE_BIN)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         wait_for_rscode(proc.pid)
-        snap("greeter_ws1", 1.8, proc.pid, wait_s=0.9)
+        time.sleep(1.3)
         close_proc(proc)
-        time.sleep(0.35)
+        time.sleep(0.45)
 
-        # 2. Open rscode directly on demo project (`multi_tab=false`, `status_bar=false`)
+        # 2. Launch rscode directly on demo project (`multi_tab=false`, `status_bar=false`)
         proc = subprocess.Popen(
-            [str(RSCode_BIN), str(DEMO_DIR / "src" / "main.rs")],
+            [str(RSCODE_BIN), str(DEMO_DIR / "src" / "main.rs")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         wait_for_rscode(proc.pid)
         pid = proc.pid
-        snap("rust_minimal", 2.0, pid, wait_s=1.4)
+        time.sleep(1.4)
 
-        # 3. Quick Open -> open lib.rs
-        quick_open("", pid)
-        snap("quick_open", 1.3, pid, wait_s=0.4)
-        type_text("lib.rs", pid)
-        press("Return", pid)
-        snap("lib_rs_single_tab", 1.4, pid, wait_s=0.6)
+        # 3. LIVE typing inside Rust editor! Move down to inside fn main() and add a line.
+        for _ in range(19):
+            press("Down", pid, wait_s=0.05)
+        press("End", pid, wait_s=0.1)
+        press("Return", pid, wait_s=0.15)
+        type_human('let msg = "Hello, RSCode!";', pid, delay_ms=52)
+        press("Return", pid, wait_s=0.15)
+        type_human('println!("{msg}");', pid, delay_ms=52)
+        time.sleep(0.9)
 
-        # 4. Toggle Multiple Tabs & Status Bar ON via Command Palette
-        palette_cmd("Toggle Multiple Tabs", pid)
-        quick_open("main.rs", pid)
-        press("Return", pid)
-        snap("multi_tab_on", 1.4, pid, wait_s=0.6)
+        # 4. Quick Open (live typing!) -> open lib.rs in single-tab mode
+        quick_open("lib.rs", pid, delay_ms=65)
+        press("Return", pid, wait_s=0.9)
 
-        palette_cmd("Toggle Status Bar", pid)
-        snap("status_bar_on", 1.4, pid, wait_s=0.5)
+        # 5. Toggle Multiple Tabs ON & switch back to main.rs (shows tab bar appear live!)
+        palette_cmd("Toggle Multiple Tabs", pid, hold_after=0.5)
+        quick_open("main.rs", pid, delay_ms=55)
+        press("Return", pid, wait_s=0.8)
 
-        # 5. Find in file
+        # 6. Toggle Status Bar ON (shows status bar appear live!)
+        palette_cmd("Toggle Status Bar", pid, hold_after=0.8)
+
+        # 7. Live Finder typing + match cycling!
         ctrl_key("f", pid)
-        type_text("player", pid)
-        snap("finder", 1.7, pid, wait_s=0.4)
-        press("Escape", pid)
-        press("Right", pid)
+        type_human("player", pid, delay_ms=60)
+        time.sleep(0.3)
+        press("Return", pid, wait_s=0.4)
+        press("Return", pid, wait_s=0.4)
+        press("Escape", pid, wait_s=0.25)
+        press("Right", pid, wait_s=0.15)
 
-        # 6. Bottom Panel (Output / Problems / References / LSP Log / Terminal)
-        palette_cmd("Toggle Integrated Terminal", pid)
-        snap("bottom_panel", 2.0, pid, wait_s=0.6)
-        palette_cmd("Toggle Integrated Terminal", pid)
+        # 8. Bottom Panel open & close
+        palette_cmd("Toggle Integrated Terminal", pid, hold_after=1.1)
+        palette_cmd("Toggle Integrated Terminal", pid, hold_after=0.4)
 
-        # 7. Extensions & Themes Sidebar
-        palette_cmd("Extensions", pid)
-        snap("extensions_sidebar", 1.9, pid, wait_s=0.55)
-
-        # 8. Command Palette theme picker
-        ctrl_key("p", pid)
-        type_text(">Theme:", pid)
-        snap("palette_themes", 1.4, pid, wait_s=0.35)
-        press("Escape", pid)
-
-        # 9. Live Theme Switching
-        for theme_query, slug in [
-            ("Theme: Default", "theme_default"),
-            ("Theme: Tokyo Night", "theme_tokyo"),
-            ("Theme: Catppuccin Mocha", "theme_catppuccin"),
-            ("Theme: Rose Pine", "theme_rose_pine"),
-            ("Theme: Material Ocean Green", "theme_green"),
+        # 9. Extensions & Themes Sidebar + live theme cycling
+        palette_cmd("Extensions", pid, hold_after=1.0)
+        for theme_query in [
+            "Theme: Default",
+            "Theme: Tokyo Night",
+            "Theme: Catppuccin Mocha",
+            "Theme: Rose Pine",
+            "Theme: Material Ocean Green",
         ]:
-            palette_cmd(theme_query, pid)
-            snap(slug, 1.5, pid, wait_s=0.5)
+            palette_cmd(theme_query, pid, delay_ms=38, hold_after=0.75)
 
-        # 10. Toggle Multiple Tabs & Status Bar back OFF
-        palette_cmd("Toggle Multiple Tabs", pid)
-        palette_cmd("Toggle Status Bar", pid)
-        snap("final_clean", 1.6, pid, wait_s=0.5)
+        # 10. Toggle Multiple Tabs & Status Bar back OFF cleanly
+        palette_cmd("Toggle Multiple Tabs", pid, delay_ms=38, hold_after=0.45)
+        palette_cmd("Toggle Status Bar", pid, delay_ms=38, hold_after=0.8)
 
-        encode_gif(frames, OUT_GIF)
-        print(
-            f"[DONE] Wrote {OUT_GIF} ({OUT_GIF.stat().st_size / 1024:.1f} KiB, {len(frames)} scenes)",
-            flush=True,
-        )
+        t_frames = recorder.frames
+        recorder.stop()
+        recorder = None
+        print(f"Captured {t_frames} live frames -> encoding GIF ({args.gif_fps} FPS, {args.width}px)...", flush=True)
+
+        mp4_to_gif(TEMP_MP4, args.out, args.gif_fps, args.width)
+        size_mb = args.out.stat().st_size / (1024 * 1024)
+        print(f"[DONE] Wrote {args.out} ({size_mb:.2f} MiB, {t_frames} raw frames)", flush=True)
         return 0
 
     finally:
         release_mods()
+        if recorder is not None:
+            try:
+                recorder.stop()
+            except Exception:
+                pass
         close_proc(proc)
         if orig_config_bytes is not None:
             CONFIG_PATH.write_bytes(orig_config_bytes)
         shutil.rmtree(DEMO_DIR, ignore_errors=True)
+        TEMP_PALETTE.unlink(missing_ok=True)
+        if not args.keep_mp4:
+            TEMP_MP4.unlink(missing_ok=True)
         focus_ws(orig_ws)
         print(f"Restored config.json and workspace {orig_ws}", flush=True)
 
