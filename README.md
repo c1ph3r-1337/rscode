@@ -26,6 +26,10 @@
 
 ---
 
+<p align="center">
+  <img src="assets/rscode-demo.gif" alt="RSCode demo tour — start screen, Rust semantic highlighting, inlay hints, Quick Open, multi-tab bar, Finder, Terminal, Extensions, and live theme switching" width="900">
+</p>
+
 ## Features
 
 - **Native GPUI rendering** — GPU-accelerated UI, smooth scrolling, crisp proportional and monospace text shaping (`SF Pro Rounded` with automatic italic fallback resolution via `fc-match`), zero-drift caret and click placement.
@@ -33,7 +37,7 @@
 - **Native TOML + Taplo LSP** — Dedicated TOML 1.0 tokenizer (tables, dotted/quoted keys, escapes, numbers, dates, inline tables) plus multi-server `taplo lsp stdio` backend (auto-falls back to locally installed `tamasfe.even-better-toml`'s `dist/server.js` under `node --stdio` when `taplo` is not in `PATH`).
 - **Workspace file watching** — `notify`-backed recursive watcher emitting `workspace/didChangeWatchedFiles` for `Cargo.toml`, `Cargo.lock`, `*.rs`, `*.toml`, and `taplo.toml`.
 - **Full-line syntax fallback** — Unlinked scratch `.rs` files preserve accurate coloring for macros (`println!`), namespaces (`io::`), function calls, primitives (`i32`, `u32`), escapes (`\n`, `\x..`, `\u{..}`), and format placeholders (`{}` / `{var}`).
-- **Smart editor ergonomics** — Multi-tab open buffers bar, persistent bottom Status Bar (`RA`/`Taplo`, clickable error/warn counts, `Ln/Col`, encoding, language), auto-closing brackets and quotes, closer skip-over, smart 3-line `Enter` inside pairs, rainbow bracket pairs and vertical bracket guides, Sticky Scroll, closing-brace labels (`} fn main`), `▶ Run` CodeLens, undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), full mouse/keyboard selection, surround selection, and right-click editor context menu.
+- **Smart editor ergonomics** — Toggleable multi-tab open buffers bar and persistent bottom Status Bar (`RA`/`Taplo`, clickable error/warn counts, `Ln/Col`, encoding, language), auto-closing brackets and quotes, closer skip-over, smart 3-line `Enter` inside pairs, rainbow bracket pairs and vertical bracket guides, Sticky Scroll, closing-brace labels (`} fn main`), `▶ Run` CodeLens, undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), full mouse/keyboard selection, surround selection, and right-click editor context menu.
 - **Persistent cross-file Finder** — Case-sensitive toggle, inline highlight of active and secondary matches, `F3` / `Shift+F3` cycling, and focus-isolated input.
 - **Quick Open & Command Palette** — `Ctrl+P` with Material icons, relative paths, recently opened files first, `:line` / `file:line` jump, `>` switch to Command Palette, blinking caret, keybinding chips, and per-row `×` close/remove buttons.
 - **Explorer & inline editing** — Right-click context menu (New File/Folder, Cut/Copy/Paste, Rename `F2`, Delete to Trash, Reveal in File Manager, Open in Terminal), inline blinking caret placed directly next to the focused file, click-outside cancel, and Git status badges with a single scroll-tracking overview indicator.
