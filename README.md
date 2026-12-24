@@ -35,48 +35,9 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
 
 ## Features
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Rust &amp; LSP Parity</h3>
-      <ul>
-        <li>Built-in <code>rust-analyzer</code> client with UTF-8 / UTF-16 negotiation, graceful <code>shutdown</code>, <code>$/cancelRequest</code>, and real <code>workspace/configuration</code></li>
-        <li>Semantic highlighting with <code>mutable</code>, <code>unsafe</code>, and <code>deprecated</code> modifiers</li>
-        <li>Plain grey inlay hints with double-click insertion &amp; full-line fallback for scratch files</li>
-        <li>Cursor-anchored IntelliSense, ghost text, rich Markdown hover card, and <code>Ctrl+.</code> Code Actions popup</li>
-        <li>Wavy diagnostic squiggles, <code>Problems</code>, <code>References</code>, and live <code>LSP Log</code> bottom tabs</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Fast Native Editing</h3>
-      <ul>
-        <li>GPU-accelerated GPUI rendering with automatic italic font fallback via <code>fc-match</code></li>
-        <li>Toggleable <b>Multi-Tab bar</b> and persistent <b>Status Bar</b> (<code>RA</code>/<code>Taplo</code>, error/warn counts, <code>Ln/Col</code>, encoding)</li>
-        <li>Auto-closing brackets/quotes, closer skip-over, rainbow bracket pairs &amp; indent guides, Sticky Scroll, closing-brace labels, and <code>▶ Run</code> CodeLens</li>
-        <li>Undo/Redo (<code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code>), surround selection, and cross-file persistent Finder</li>
-        <li>Wayland <code>app_id = "rscode"</code> &amp; responsive start screen for compact floating windows</li>
-      </ul>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>TOML, Crates &amp; Watching</h3>
-      <ul>
-        <li>Native TOML 1.0 tokenizer + multi-server Taplo LSP (<code>taplo lsp stdio</code> or local Node <code>dist/server.js --stdio</code> fallback)</li>
-        <li>Bounded async <code>Cargo.toml</code> <code>crates.io</code> checker (<code>≤4</code> workers, 24h TTL disk cache, inline upgrade badges)</li>
-        <li><code>notify</code>-backed workspace watcher emitting <code>workspace/didChangeWatchedFiles</code> for Rust &amp; TOML manifests</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Navigation, Explorer &amp; Shell</h3>
-      <ul>
-        <li>Quick Open (<code>Ctrl+P</code>) with Material icons, recents, <code>:line</code> jump, and <code>&gt;</code> Command Palette switch</li>
-        <li>Explorer context menu, inline blinking New File/Folder next to focused item, and Git status badges with a scroll-tracking overview indicator</li>
-        <li>Embedded shell Terminal &amp; interactive <code>stdin</code> Output panel (<code>cargo run</code>, <code>--bin</code>, <code>--example</code>, standalone <code>rustc</code>)</li>
-      </ul>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="assets/features.svg" alt="RSCode features overview" width="900" />
+</p>
 
 ---
 
