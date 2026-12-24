@@ -68,6 +68,7 @@ pub struct SemanticSpan {
     pub start: usize,
     pub end: usize,
     pub token_type: String,
+    pub mutable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +218,7 @@ impl LspClient {
         let initialized = Arc::new(Mutex::new(false));
         let pending_after_init: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let token_mod_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let _ = tx.send(LspEvent::Status(LspStatus::Starting));
 
         let tx_reader = tx.clone();
@@ -225,10 +227,11 @@ impl LspClient {
         let init_flag = initialized.clone();
         let queued_reader = pending_after_init.clone();
         let legend_reader = token_legend.clone();
+        let mod_legend_reader = token_mod_legend.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Some(msg) = read_lsp_message(&mut reader) {
-                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag, &queued_reader, &legend_reader);
+                handle_message(msg, &tx_reader, &pending_reader, &stdin_reader, &init_flag, &queued_reader, &legend_reader, &mod_legend_reader);
             }
             let _ = tx_reader.send(LspEvent::Status(LspStatus::Error("exited".into())));
         });
@@ -490,6 +493,7 @@ fn handle_message(
     init_flag: &Arc<Mutex<bool>>,
     pending_after_init: &Arc<Mutex<Vec<Value>>>,
     legend: &Arc<Mutex<Vec<String>>>,
+    mod_legend: &Arc<Mutex<Vec<String>>>,
 ) {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         match method {
@@ -571,6 +575,9 @@ fn handle_message(
             if let Some(types) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"].as_array() {
                 *legend.lock().unwrap() = types.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
+            if let Some(mods) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"].as_array() {
+                *mod_legend.lock().unwrap() = mods.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
             if let Ok(mut w) = stdin.lock() {
                 // MUST send `initialized` BEFORE flushing any queued `didOpen` / `didChange`!
                 let _ = write_lsp_message(&mut *w, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
@@ -585,6 +592,8 @@ fn handle_message(
         }
         PendingKind::SemanticTokens { version } => {
             let legend = legend.lock().unwrap();
+            let mod_legend = mod_legend.lock().unwrap();
+            let mut_bit = mod_legend.iter().position(|m| m == "mutable").map(|i| 1u64 << i);
             let mut items = Vec::new();
             if let Some(data) = result["data"].as_array() {
                 let (mut line, mut col) = (0usize, 0usize);
@@ -593,6 +602,8 @@ fn handle_message(
                     let ds = chunk[1].as_u64().unwrap_or(0) as usize;
                     let len = chunk[2].as_u64().unwrap_or(0) as usize;
                     let ty = chunk[3].as_u64().unwrap_or(0) as usize;
+                    let mods = chunk[4].as_u64().unwrap_or(0);
+                    let mutable = mut_bit.is_some_and(|bit| (mods & bit) != 0);
                     if dl > 0 {
                         line += dl;
                         col = ds;
@@ -600,7 +611,7 @@ fn handle_message(
                         col += ds;
                     }
                     if let Some(token_type) = legend.get(ty) {
-                        items.push(SemanticSpan { line, start: col, end: col + len, token_type: token_type.clone() });
+                        items.push(SemanticSpan { line, start: col, end: col + len, token_type: token_type.clone(), mutable });
                     }
                 }
             }

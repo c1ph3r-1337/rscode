@@ -9,7 +9,7 @@ use gpui::{
     BoxShadow, ClipboardItem, Context, Div, FocusHandle, Focusable, Font, FontStyle,
     HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Render, Rgba, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, TextRun, Window, div, point,
+    SharedString, StatefulInteractiveElement, Styled, StyledText, TextRun, UnderlineStyle, Window, div, point,
     prelude::FluentBuilder, px, relative, rgba,
 };
 
@@ -2279,14 +2279,13 @@ impl Workbench {
         let t = &self.theme;
         match token_type {
             "function" | "method" | "macro" => (t.syn_func, false),
-            "keyword" => (t.syn_number, true),
+            "keyword" | "selfKeyword" | "boolean" | "lifetime" => (t.syn_number, true),
             "string" => (t.syn_string, false),
             "formatSpecifier" | "escapeSequence" => (t.syn_punct, false),
             "comment" => (t.syn_comment, true),
-            "type" | "struct" | "enum" | "interface" | "trait" | "typeAlias" | "builtinType" | "typeParameter" => (t.syn_type, false),
+            "type" | "struct" | "enum" | "enumMember" | "interface" | "trait" | "typeAlias" | "builtinType" | "typeParameter" | "selfTypeKeyword" | "attribute" | "builtinAttribute" | "derive" | "deriveHelper" | "namespace" => (t.syn_type, false),
             "number" => (t.syn_number, false),
-            "property" | "enumMember" => (rgba(0xf07178ff), false),
-            "namespace" => (t.syn_type, false),
+            "property" => (rgba(0xf07178ff), false),
             "punctuation" | "operator" => (t.syn_punct, false),
             "parameter" | "variable" => (t.fg, false),
             _ => (t.fg, false),
@@ -2296,24 +2295,24 @@ impl Workbench {
     fn bracket_color(depth: usize) -> Rgba {
         match depth % 3 {
             0 => rgba(0xffd700ff), // Gold (VS Code bracket depth 0)
-            1 => rgba(0xda70d6ff), // Orchid / pink-magenta (VS Code bracket depth 1)
-            _ => rgba(0x179fffff), // Sky blue (VS Code bracket depth 2)
+            1 => rgba(0x179fffff), // Sky blue (matches Material Ocean reference depth 1)
+            _ => rgba(0xda70d6ff), // Orchid (depth 2)
         }
     }
 
     /// Splits syntax tokens along exact find-match byte ranges so matched words/strings glow cleanly.
     fn highlight_find_matches(
-        tokens: Vec<(String, Rgba, bool)>,
+        tokens: Vec<(String, Rgba, bool, bool)>,
         matches: &[(usize, usize, bool)],
         other_bg: Rgba,
         active_bg: Rgba,
-    ) -> Vec<(String, Rgba, bool, Option<Rgba>)> {
+    ) -> Vec<(String, Rgba, bool, bool, Option<Rgba>)> {
         if matches.is_empty() {
-            return tokens.into_iter().map(|(s, c, it)| (s, c, it, None)).collect();
+            return tokens.into_iter().map(|(s, c, it, ul)| (s, c, it, ul, None)).collect();
         }
         let mut out = Vec::with_capacity(tokens.len() + matches.len() * 2);
         let mut byte_pos = 0usize;
-        for (text, color, italic) in tokens {
+        for (text, color, italic, underline) in tokens {
             let tok_len = text.len();
             let tok_end = byte_pos + tok_len;
             let mut cur = byte_pos;
@@ -2327,20 +2326,20 @@ impl Workbench {
                     let a = cur - byte_pos;
                     let b = ov_s - byte_pos;
                     if text.is_char_boundary(a) && text.is_char_boundary(b) {
-                        out.push((text[a..b].to_owned(), color, italic, None));
+                        out.push((text[a..b].to_owned(), color, italic, underline, None));
                     }
                 }
                 let a = ov_s - byte_pos;
                 let b = ov_e - byte_pos;
                 if text.is_char_boundary(a) && text.is_char_boundary(b) && b > a {
-                    out.push((text[a..b].to_owned(), color, italic, Some(if is_active { active_bg } else { other_bg })));
+                    out.push((text[a..b].to_owned(), color, italic, underline, Some(if is_active { active_bg } else { other_bg })));
                 }
                 cur = ov_e;
             }
             if cur < tok_end {
                 let a = cur - byte_pos;
                 if text.is_char_boundary(a) {
-                    out.push((text[a..].to_owned(), color, italic, None));
+                    out.push((text[a..].to_owned(), color, italic, underline, None));
                 }
             }
             byte_pos = tok_end;
@@ -2348,9 +2347,9 @@ impl Workbench {
         out
     }
 
-    fn colorize_brackets(tokens: Vec<(String, Rgba, bool, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool)> {
+    fn colorize_brackets(tokens: Vec<(String, Rgba, bool, bool, bool)>, depth: &mut usize) -> Vec<(String, Rgba, bool, bool)> {
         let mut out = Vec::with_capacity(tokens.len());
-        for (text, color, italic, allow_bracket_color) in tokens {
+        for (text, color, italic, underline, allow_bracket_color) in tokens {
             let is_bracket_run = allow_bracket_color && !text.is_empty() && text.chars().all(|c| "(){}[]".contains(c));
             if is_bracket_run {
                 for ch in text.chars() {
@@ -2362,23 +2361,23 @@ impl Workbench {
                         *depth = depth.saturating_sub(1);
                         Self::bracket_color(*depth)
                     };
-                    out.push((ch.to_string(), c, false));
+                    out.push((ch.to_string(), c, false, false));
                 }
             } else {
-                out.push((text, color, italic));
+                out.push((text, color, italic, underline));
             }
         }
         out
     }
 
-    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool)> {
+    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool, bool)> {
         let t = &self.theme;
         if sem_spans.is_empty() {
             return tokenize_line(line)
                 .into_iter()
                 .map(|tok| {
                     let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
-                    (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br)
+                    (tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), false, allow_br)
                 })
                 .collect();
         }
@@ -2394,7 +2393,7 @@ impl Workbench {
                 let gap: String = chars[cursor..s].iter().collect();
                 for tok in tokenize_line(&gap) {
                     let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
-                    out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
+                    out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), false, allow_br));
                 }
             }
             if e > s {
@@ -2408,7 +2407,7 @@ impl Workbench {
                         } else {
                             t.syn_string
                         };
-                        out.push((tok.text, col, false, false));
+                        out.push((tok.text, col, false, false, false));
                     }
                 } else if span.token_type == "unresolvedReference" {
                     // In unlinked scratch files, rust-analyzer emits `unresolvedReference` for `i32`/`io`/etc. — use fallback rules
@@ -2424,13 +2423,13 @@ impl Workbench {
                             tok.kind
                         };
                         let allow_br = !matches!(kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
-                        out.push((tok.text, self.token_color(kind), Self::token_is_italic(kind), allow_br));
+                        out.push((tok.text, self.token_color(kind), Self::token_is_italic(kind), false, allow_br));
                     }
                 } else {
                     let (color, italic) = self.semantic_color(&span.token_type);
                     // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
                     let allow_br = !matches!(span.token_type.as_str(), "string" | "comment" | "formatSpecifier" | "escapeSequence");
-                    out.push((text, color, italic, allow_br));
+                    out.push((text, color, italic, span.mutable, allow_br));
                 }
                 cursor = e;
             }
@@ -2439,7 +2438,7 @@ impl Workbench {
             let tail: String = chars[cursor..].iter().collect();
             for tok in tokenize_line(&tail) {
                 let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
-                out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
+                out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), false, allow_br));
             }
         }
         out
@@ -2866,7 +2865,7 @@ impl Workbench {
                 if sel_e > sel_s {
                     let mut out = Vec::with_capacity(highlighted_tokens.len() + 2);
                     let mut bp = 0usize;
-                    for (txt, col, it, bg) in highlighted_tokens {
+                    for (txt, col, it, ul, bg) in highlighted_tokens {
                         let te = bp + txt.len();
                         let mut cur = bp;
                         if sel_s < te && sel_e > cur {
@@ -2875,19 +2874,19 @@ impl Workbench {
                             if ov_s > cur {
                                 let (a, b) = (cur - bp, ov_s - bp);
                                 if txt.is_char_boundary(a) && txt.is_char_boundary(b) {
-                                    out.push((txt[a..b].to_owned(), col, it, bg));
+                                    out.push((txt[a..b].to_owned(), col, it, ul, bg));
                                 }
                             }
                             let (a, b) = (ov_s - bp, ov_e - bp);
                             if txt.is_char_boundary(a) && txt.is_char_boundary(b) && b > a {
-                                out.push((txt[a..b].to_owned(), col, it, Some(t.selection)));
+                                out.push((txt[a..b].to_owned(), col, it, ul, Some(t.selection)));
                             }
                             cur = ov_e;
                         }
                         if cur < te {
                             let a = cur - bp;
                             if txt.is_char_boundary(a) {
-                                out.push((txt[a..].to_owned(), col, it, bg));
+                                out.push((txt[a..].to_owned(), col, it, ul, bg));
                             }
                         }
                         bp = te;
@@ -2980,9 +2979,9 @@ impl Workbench {
             let hint_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.72 };
             let hint_bg: Option<Rgba> = None;
 
-            // Compose visual string, highlights, text runs, and synthetic span map (for exact click-to-source mapping).
+            // Compose visual string, text runs (exact italic font + underline!), and synthetic span map.
+            let italic_family = resolve_italic_font_family(&self.config.font_family);
             let mut visual_text = String::with_capacity(line.len() + 32);
-            let mut hl_ranges: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
             let mut text_runs: Vec<TextRun> = Vec::new();
             let mut synthetic_spans: Vec<(usize, usize)> = Vec::new(); // (visual_start, visual_end)
             let mut hint_click_spans: Vec<(usize, usize, usize, String)> = Vec::new(); // (vis_start, vis_end, src_col, insert_text)
@@ -2992,16 +2991,16 @@ impl Workbench {
                 ..Font::default()
             };
             let font_italic = Font {
-                family: SharedString::from(self.config.font_family.clone()),
+                family: SharedString::from(italic_family),
                 style: FontStyle::Italic,
                 ..Font::default()
             };
             let push_run = |vt: &mut String,
-                            hl: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
                             tr: &mut Vec<TextRun>,
                             s: &str,
                             color: Rgba,
                             italic: bool,
+                            underline: bool,
                             bg: Option<Rgba>| {
                 if s.is_empty() {
                     return;
@@ -3010,21 +3009,16 @@ impl Workbench {
                 vt.push_str(s);
                 let end = vt.len();
                 let font = if italic { font_italic.clone() } else { font_normal.clone() };
-                hl.push((
-                    start..end,
-                    HighlightStyle {
-                        color: Some(color.into()),
-                        font_style: italic.then_some(FontStyle::Italic),
-                        background_color: bg.map(Into::into),
-                        ..Default::default()
-                    },
-                ));
                 tr.push(TextRun {
                     len: end - start,
                     font,
                     color: color.into(),
                     background_color: bg.map(Into::into),
-                    underline: None,
+                    underline: underline.then_some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(color.into()),
+                        wavy: false,
+                    }),
                     strikethrough: None,
                 });
             };
@@ -3037,14 +3031,14 @@ impl Workbench {
                 let c = buf.cursor_col.min(line.len());
                 if line.is_char_boundary(c) { c } else { line.len() }
             };
-            for (text, color, italic, bg_hl) in highlighted_tokens {
+            for (text, color, italic, underline, bg_hl) in highlighted_tokens {
                 let mut tok_pos = 0usize;
                 while tok_pos < text.len() {
                     // Flush any inlay hints or ghost completion right at `src_pos`.
                     while hint_i < line_hints.len() && line_hints[hint_i].0 <= src_pos {
                         let (_, lbl, edit_meta) = &line_hints[hint_i];
                         let s0 = visual_text.len();
-                        push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, lbl, hint_color, false, hint_bg);
+                        push_run(&mut visual_text, &mut text_runs, lbl, hint_color, false, false, hint_bg);
                         let e0 = visual_text.len();
                         synthetic_spans.push((s0, e0));
                         if let Some((col_s, ins)) = edit_meta.split_once('\0')
@@ -3063,7 +3057,7 @@ impl Workbench {
                             caret_visual_idx = Some(visual_text.len());
                         }
                         let s0 = visual_text.len();
-                        push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, gs, ghost_color, false, None);
+                        push_run(&mut visual_text, &mut text_runs, gs, ghost_color, false, false, None);
                         synthetic_spans.push((s0, visual_text.len()));
                         ghost_done = true;
                     }
@@ -3088,7 +3082,7 @@ impl Workbench {
                     }
                     let slice_end = tok_pos + (next_src - src_pos);
                     if text.is_char_boundary(tok_pos) && text.is_char_boundary(slice_end) && slice_end > tok_pos {
-                        push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, &text[tok_pos..slice_end], color, italic, bg_hl);
+                        push_run(&mut visual_text, &mut text_runs, &text[tok_pos..slice_end], color, italic, underline, bg_hl);
                     }
                     src_pos = next_src;
                     tok_pos = slice_end;
@@ -3098,7 +3092,7 @@ impl Workbench {
             while hint_i < line_hints.len() {
                 let (_, lbl, edit_meta) = &line_hints[hint_i];
                 let s0 = visual_text.len();
-                push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, lbl, hint_color, false, hint_bg);
+                push_run(&mut visual_text, &mut text_runs, lbl, hint_color, false, false, hint_bg);
                 let e0 = visual_text.len();
                 synthetic_spans.push((s0, e0));
                 if let Some((col_s, ins)) = edit_meta.split_once('\0')
@@ -3115,7 +3109,7 @@ impl Workbench {
                 && let Some(gs) = &ghost_suffix
             {
                 let s0 = visual_text.len();
-                push_run(&mut visual_text, &mut hl_ranges, &mut text_runs, gs, ghost_color, false, None);
+                push_run(&mut visual_text, &mut text_runs, gs, ghost_color, false, false, None);
                 synthetic_spans.push((s0, visual_text.len()));
             }
 
@@ -3170,7 +3164,7 @@ impl Workbench {
             } else {
                 code_row = code_row.child(
                     StyledText::new(SharedString::from(visual_text.clone()))
-                        .with_highlights(hl_ranges),
+                        .with_runs(text_runs.clone()),
                 );
             }
             // Closing-brace inlay label (`} fn main`, matching reference screenshot).
@@ -6087,6 +6081,40 @@ impl Focusable for Workbench {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+fn resolve_italic_font_family(family: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(family).cloned() {
+        return hit;
+    }
+    let has_italic = |fam: &str| -> bool {
+        Command::new("fc-match")
+            .args([format!("{fam}:italic"), "--format=%{family}\n%{style}".into()])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|out| {
+                let mut lines = out.lines();
+                let matched_fam = lines.next().unwrap_or("");
+                let style = lines.next().unwrap_or("");
+                matched_fam.eq_ignore_ascii_case(fam) && (style.contains("Italic") || style.contains("Oblique"))
+            })
+    };
+    let resolved = if has_italic(family) {
+        family.to_owned()
+    } else if family.eq_ignore_ascii_case("SF Pro Rounded") && has_italic("SF Pro Display") {
+        "SF Pro Display".to_owned()
+    } else if has_italic("Inter Display") {
+        "Inter Display".to_owned()
+    } else if has_italic("Noto Sans") {
+        "Noto Sans".to_owned()
+    } else {
+        family.to_owned()
+    };
+    cache.lock().unwrap().insert(family.to_owned(), resolved.clone());
+    resolved
 }
 
 struct QuickOpenItem {
