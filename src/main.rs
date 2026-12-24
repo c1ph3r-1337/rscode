@@ -3,6 +3,7 @@ mod crates;
 mod editor;
 mod git;
 mod lsp;
+mod security;
 mod syntax;
 mod theme;
 mod workbench;

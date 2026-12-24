@@ -151,6 +151,8 @@ pub struct Workbench {
     selected_ext_id: Option<String>,
     ext_detail_scroll: usize,
     ext_updates: Arc<Mutex<HashMap<String, Option<String>>>>,
+    ext_sizes: Arc<Mutex<HashMap<PathBuf, String>>>,
+    ext_size_inflight: Arc<Mutex<HashSet<PathBuf>>>,
     ext_checking: Arc<Mutex<bool>>,
     ext_busy_msg: Option<String>,
     crate_versions: Arc<Mutex<HashMap<String, Option<String>>>>,
@@ -240,9 +242,11 @@ impl Workbench {
             selected_ext_id: None,
             ext_detail_scroll: 0,
             ext_updates: Arc::new(Mutex::new(HashMap::new())),
+            ext_sizes: Arc::new(Mutex::new(HashMap::new())),
+            ext_size_inflight: Arc::new(Mutex::new(HashSet::new())),
             ext_checking: Arc::new(Mutex::new(false)),
             ext_busy_msg: None,
-            crate_versions: Arc::new(Mutex::new(HashMap::new())),
+            crate_versions: Arc::new(Mutex::new(crate::crates::load_crate_disk_cache())),
             crate_in_flight: Arc::new(Mutex::new(HashSet::new())),
             ext_query: String::new(),
             ext_search_focused: false,
@@ -432,10 +436,15 @@ impl Workbench {
         let abs = std::fs::canonicalize(&path).unwrap_or(path);
         match BufferState::from_file(abs.clone()) {
             Ok(mut buf) => {
-                if let Some(prev) = &self.editor
-                    && prev.find_open
-                {
-                    buf.carry_find_from(prev);
+                if let Some(prev) = &self.editor {
+                    if prev.find_open {
+                        buf.carry_find_from(prev);
+                    }
+                    if let (Some(client), Some(prev_p)) = (&self.lsp, &prev.path)
+                        && prev_p != &abs
+                    {
+                        client.did_close(prev_p);
+                    }
                 }
                 if self.workspace.is_none()
                     && let Some(parent) = abs.parent().map(Path::to_path_buf)
@@ -548,27 +557,32 @@ impl Workbench {
                         buf.diagnostics = items;
                     }
                 }
-                LspEvent::InlayHints { uri, version, items } => {
+                LspEvent::InlayHints { uri, version, request_gen, items } => {
                     if let Some(buf) = &mut self.editor
                         && let Some(p) = &buf.path
                         && crate::lsp::file_uri(p) == uri
                         && version >= client.current_doc_version(p)
+                        && request_gen >= client.latest_gen_for(&uri, "inlay")
                     {
                         buf.inlay_hints = items;
                     }
                 }
-                LspEvent::SemanticTokens { uri, version, items } => {
+                LspEvent::SemanticTokens { uri, version, request_gen, items } => {
                     if let Some(buf) = &mut self.editor
                         && let Some(p) = &buf.path
                         && crate::lsp::file_uri(p) == uri
                         && version >= client.current_doc_version(p)
+                        && request_gen >= client.latest_gen_for(&uri, "semantic")
                     {
                         buf.semantic_tokens = items;
                     }
                 }
-                LspEvent::Hover { text, line, col } => {
+                LspEvent::Hover { uri, request_gen, text, line, col } => {
+                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
                     if self.overlay == OverlayMode::None
                         && !text.is_empty()
+                        && cur_uri.as_deref() == Some(uri.as_str())
+                        && request_gen >= client.latest_gen_for(&uri, "hover")
                         && self.hover_word_key.is_none_or(|(hl, _, _)| hl == line)
                     {
                         self.hover_text = Some(text);
@@ -577,24 +591,34 @@ impl Workbench {
                         self.hover_clear_at = None;
                     }
                 }
-                LspEvent::Completions { items } => {
-                    self.completions = items;
-                    self.completion_index = 0;
-                    self.completion_scroll = 0;
-                    self.completion_navigated = false;
-                }
-                LspEvent::Definition { path, line, col } => {
-                    self.open_file(path, cx);
-                    if let Some(buf) = &mut self.editor {
-                        buf.cursor_line = line;
-                        buf.cursor_col = col;
-                        buf.clamp_cursor();
-                        buf.scroll_line = (line as f32 - 6.0).max(0.0);
+                LspEvent::Completions { uri, request_gen, items } => {
+                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "completion") {
+                        self.completions = items;
+                        self.completion_index = 0;
+                        self.completion_scroll = 0;
+                        self.completion_navigated = false;
                     }
                 }
-                LspEvent::CodeActions { items } => {
-                    self.code_actions = items;
+                LspEvent::Definition { uri, request_gen, path, line, col } => {
+                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "definition") {
+                        self.open_file(path, cx);
+                        if let Some(buf) = &mut self.editor {
+                            buf.cursor_line = line;
+                            buf.cursor_col = col;
+                            buf.clamp_cursor();
+                            buf.scroll_line = (line as f32 - 6.0).max(0.0);
+                        }
+                    }
                 }
+                LspEvent::CodeActions { uri, request_gen, items } => {
+                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "code_action") {
+                        self.code_actions = items;
+                    }
+                }
+                LspEvent::Log(_) => {}
             }
         }
         if changed {
@@ -693,8 +717,31 @@ impl Workbench {
     }
 
     fn crate_checker_enabled(&self) -> bool {
-        !(self.config.is_extension_disabled("tamasfe.even-better-toml")
-            && self.config.is_extension_disabled("fill-labs.dependi"))
+        let ebt_on = !self.config.is_extension_disabled("tamasfe.even-better-toml");
+        let dependi_on = !self.config.is_extension_disabled("fill-labs.dependi");
+        ebt_on || dependi_on
+    }
+
+    fn ensure_ext_size_cached(&self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.ext_sizes.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dir) {
+            return;
+        }
+        if !self.ext_size_inflight.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.clone()) {
+            return;
+        }
+        let sizes = self.ext_sizes.clone();
+        let inflight = self.ext_size_inflight.clone();
+        cx.spawn(async move |this, cx| {
+            let dir_bg = dir.clone();
+            let label = cx
+                .background_executor()
+                .spawn(async move { format_dir_size(dir_size_bytes(&dir_bg)) })
+                .await;
+            sizes.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.clone(), label);
+            inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&dir);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn check_cargo_toml_crates(&mut self, cx: &mut Context<Self>) {
@@ -707,8 +754,8 @@ impl Workbench {
         }
         let deps = crate::crates::parse_cargo_deps(&buf.text());
         let to_fetch: Vec<String> = {
-            let cache = self.crate_versions.lock().unwrap();
-            let mut inflight = self.crate_in_flight.lock().unwrap();
+            let cache = self.crate_versions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inflight = self.crate_in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let mut uniq = Vec::new();
             for d in deps {
                 if !cache.contains_key(&d.name) && inflight.insert(d.name.clone()) {
@@ -725,24 +772,16 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut handles = Vec::new();
-                    for name in to_fetch {
-                        handles.push(std::thread::spawn(move || {
-                            let ver = crate::crates::fetch_latest_crate_version(&name);
-                            (name, ver)
-                        }));
-                    }
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
-                })
+                .spawn(async move { crate::crates::fetch_crate_versions_bounded(to_fetch) })
                 .await;
             {
-                let mut c = cache.lock().unwrap();
-                let mut inf = inflight.lock().unwrap();
+                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inf = inflight.lock().unwrap_or_else(|e| e.into_inner());
                 for (name, ver) in results {
                     inf.remove(&name);
                     c.insert(name, ver);
                 }
+                crate::crates::save_crate_disk_cache(&c);
             }
             let _ = this.update(cx, |_, cx| cx.notify());
         })
@@ -797,6 +836,10 @@ impl Workbench {
     }
 
     fn run_extension_cli(&mut self, action: &'static str, id: String, cx: &mut Context<Self>) {
+        if !crate::security::is_valid_extension_id(&id) {
+            self.status_toast = Some(format!("Invalid extension ID: {id}"));
+            return;
+        }
         let flag = match action {
             "install" | "update" => "--install-extension",
             "uninstall" => "--uninstall-extension",
@@ -1007,6 +1050,10 @@ impl Workbench {
     }
 
     fn delete_path(&mut self, path: &Path, permanent: bool, cx: &mut Context<Self>) {
+        if let Err(msg) = crate::security::is_safe_delete_path(path, self.workspace.as_deref()) {
+            self.status_toast = Some(msg);
+            return;
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let trashed = if !permanent {
             Command::new("gio")
@@ -1022,7 +1069,12 @@ impl Workbench {
         let result = if trashed {
             Ok("Moved to Trash")
         } else {
-            let rm = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+            // Never recurse into a symlinked directory (`SEC-005`).
+            let rm = if !crate::security::is_symlink(path) && path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
             match rm {
                 Ok(()) => Ok("Deleted"),
                 Err(e) => Err(format!("Delete failed: {e}")),
@@ -4813,6 +4865,9 @@ impl Workbench {
                                     wb.selected_ext_id = Some(ext_id.clone());
                                     wb.ext_detail_scroll = 0;
                                     wb.ext_search_focused = false;
+                                    if let Some(d) = wb.extensions.iter().find(|e| e.id == ext_id).and_then(|e| e.dir.clone()) {
+                                        wb.ensure_ext_size_cached(d, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(icon_el)
@@ -5225,7 +5280,14 @@ impl Workbench {
         let size_label = ext
             .dir
             .as_ref()
-            .map(|d| format_dir_size(dir_size_bytes(d)))
+            .map(|d| {
+                self.ext_sizes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(d)
+                    .cloned()
+                    .unwrap_or_else(|| "Calculating…".into())
+            })
             .unwrap_or_else(|| "Built-in".into());
         let hero_icon = self.render_ext_icon(&ext, 76.0, 10.0);
         let id_toggle = ext.id.clone();
@@ -5513,7 +5575,9 @@ impl Workbench {
                                                 .text_color(t.accent)
                                                 .hover(|d| d.underline())
                                                 .on_click(move |_, _, _| {
-                                                    let _ = Command::new("xdg-open").arg(&url).spawn();
+                                                    if crate::security::is_safe_external_url(&url) {
+                                                        let _ = Command::new("xdg-open").arg("--").arg(&url).spawn();
+                                                    }
                                                 })
                                                 .child("Repository ↗"),
                                         ),
@@ -6075,7 +6139,7 @@ impl Workbench {
                                         Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
                                         None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child("•")),
                                     })
-                                    .child(div().flex_none().whitespace_nowrap().text_size(px(self.s(12.5))).text_color(if selected { t.fg } else { t.fg }).child(item.name))
+                                    .child(div().flex_none().whitespace_nowrap().text_size(px(self.s(12.5))).text_color(t.fg).child(item.name))
                                     .when(!item.rel_dir.is_empty(), |el| {
                                         el.child(
                                             div()
@@ -7000,17 +7064,19 @@ fn material_icon_path(name: &str, is_dir: bool, expanded: bool) -> Option<PathBu
 }
 
 fn fetch_openvsx_latest_version(id: &str) -> Option<String> {
+    if !crate::security::is_valid_extension_id(id) {
+        return None;
+    }
     let (publisher, name) = id.split_once('.')?;
     let url = format!("https://open-vsx.org/api/{publisher}/{name}");
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "6", &url])
+        .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "--max-time", "6", "--", &url])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    // Ignore pre-release versions (e.g. rust-analyzer 0.4.x nightly) so stable installs don't show phantom updates.
     if json.get("preRelease").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return None;
     }
