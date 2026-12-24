@@ -298,7 +298,7 @@ impl LspClient {
                         "tokenModifiers": ["declaration","definition","readonly","static","deprecated","abstract","async","modification","documentation","defaultLibrary"],
                         "formats": ["relative"]
                     },
-                    "hover": { "contentFormat": ["plaintext", "markdown"] },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "completion": { "completionItem": { "snippetSupport": false } },
                     "codeAction": { "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor"] } } },
                     "definition": { "linkSupport": false }

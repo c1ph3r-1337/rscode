@@ -92,9 +92,15 @@ pub struct Workbench {
     overlay_query: String,
     overlay_index: usize,
     overlay_scroll: usize,
+    overlay_hovered: Option<usize>,
     lsp: Option<Arc<LspClient>>,
     lsp_status: LspStatus,
     hover_text: Option<String>,
+    hover_pos: Option<(usize, usize)>,
+    hover_word_key: Option<(usize, usize, usize)>,
+    hover_pending: Option<(Instant, PathBuf, usize, usize)>,
+    hover_card_hovered: bool,
+    hover_scroll: usize,
     hovered_diag_line: Option<usize>,
     completions: Vec<CompletionItem>,
     completion_index: usize,
@@ -165,9 +171,15 @@ impl Workbench {
             overlay_query: String::new(),
             overlay_index: 0,
             overlay_scroll: 0,
+            overlay_hovered: None,
             lsp: None,
             lsp_status: LspStatus::Idle,
             hover_text: None,
+            hover_pos: None,
+            hover_word_key: None,
+            hover_pending: None,
+            hover_card_hovered: false,
+            hover_scroll: 0,
             hovered_diag_line: None,
             completions: Vec::new(),
             completion_index: 0,
@@ -241,6 +253,7 @@ impl Workbench {
                     let mut should_notify = is_busy;
                     if (wb.editor.is_some()
                         || wb.bottom_open
+                        || wb.overlay != OverlayMode::None
                         || wb.new_item_is_dir.is_some()
                         || wb.rename_target.is_some()
                         || wb.ext_search_focused)
@@ -249,6 +262,16 @@ impl Workbench {
                         wb.cursor_blink_on = !wb.cursor_blink_on;
                         wb.cursor_blink_at = Instant::now();
                         should_notify = true;
+                    }
+                    if wb.overlay == OverlayMode::None
+                        && let Some((at, ref path, line, col)) = wb.hover_pending
+                        && at.elapsed() >= Duration::from_millis(300)
+                    {
+                        let p = path.clone();
+                        wb.hover_pending = None;
+                        if let Some(client) = &wb.lsp {
+                            client.request_hover(&p, line, col);
+                        }
                     }
                     if wb.config.auto_save
                         && let Some(at) = wb.last_edit_at
@@ -382,7 +405,7 @@ impl Workbench {
                 self.editor = Some(buf);
                 self.selected_tree_path = Some(abs.clone());
                 self.last_edit_at = None;
-                self.hover_text = None;
+                self.clear_hover();
                 self.hovered_diag_line = None;
                 self.completions.clear();
                 self.completion_index = 0;
@@ -477,8 +500,15 @@ impl Workbench {
                         buf.semantic_tokens = items;
                     }
                 }
-                LspEvent::Hover { text, .. } => {
-                    self.hover_text = Some(text);
+                LspEvent::Hover { text, line, col } => {
+                    if self.overlay == OverlayMode::None
+                        && !text.is_empty()
+                        && self.hover_word_key.is_none_or(|(hl, _, _)| hl == line)
+                    {
+                        self.hover_text = Some(text);
+                        self.hover_pos = Some((line, col));
+                        self.hover_scroll = 0;
+                    }
                 }
                 LspEvent::Completions { items } => {
                     self.completions = items;
@@ -593,6 +623,15 @@ impl Workbench {
             .map(Path::to_path_buf)
             .or_else(|| self.workspace.clone())
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover_text = None;
+        self.hover_pos = None;
+        self.hover_word_key = None;
+        self.hover_pending = None;
+        self.hover_card_hovered = false;
+        self.hover_scroll = 0;
     }
 
     fn active_create_dir(&self) -> Option<PathBuf> {
@@ -1121,18 +1160,26 @@ impl Workbench {
 
         // 1. Global shortcuts (always work).
         if ctrl && shift && key.eq_ignore_ascii_case("p") {
+            self.clear_hover();
             self.overlay = OverlayMode::CommandPalette;
             self.overlay_query.clear();
             self.overlay_index = 0;
             self.overlay_scroll = 0;
+            self.overlay_hovered = None;
+            self.cursor_blink_on = true;
+            self.cursor_blink_at = Instant::now();
             cx.notify();
             return;
         }
         if ctrl && !shift && key.eq_ignore_ascii_case("p") {
+            self.clear_hover();
             self.overlay = OverlayMode::QuickOpen;
             self.overlay_query.clear();
             self.overlay_index = 0;
             self.overlay_scroll = 0;
+            self.overlay_hovered = None;
+            self.cursor_blink_on = true;
+            self.cursor_blink_at = Instant::now();
             cx.notify();
             return;
         }
@@ -1230,21 +1277,24 @@ impl Workbench {
 
         // 2. Overlay input (strictly blocks editor input!).
         if self.overlay != OverlayMode::None {
+            let vis_rows = 10usize;
             match key {
                 "escape" => {
                     self.overlay = OverlayMode::None;
+                    self.overlay_hovered = None;
                 }
                 "backspace" => {
                     self.overlay_query.pop();
                     self.overlay_index = 0;
                     self.overlay_scroll = 0;
+                    self.overlay_hovered = None;
                 }
                 "down" => {
                     let count = self.overlay_item_count();
                     if count > 0 {
                         self.overlay_index = (self.overlay_index + 1).min(count - 1);
-                        if self.overlay_index >= self.overlay_scroll + 8 {
-                            self.overlay_scroll = self.overlay_index.saturating_sub(7);
+                        if self.overlay_index >= self.overlay_scroll + vis_rows {
+                            self.overlay_scroll = self.overlay_index.saturating_sub(vis_rows - 1);
                         }
                     }
                 }
@@ -1258,12 +1308,20 @@ impl Workbench {
                     self.execute_overlay_selection(cx);
                 }
                 _ if !ctrl && let Some(ch) = &ks.key_char => {
-                    self.overlay_query.push_str(ch);
+                    if self.overlay == OverlayMode::QuickOpen && self.overlay_query.is_empty() && ch == ">" {
+                        self.overlay = OverlayMode::CommandPalette;
+                        self.overlay_query.clear();
+                    } else {
+                        self.overlay_query.push_str(ch);
+                    }
                     self.overlay_index = 0;
                     self.overlay_scroll = 0;
+                    self.overlay_hovered = None;
                 }
                 _ => {}
             }
+            self.cursor_blink_on = true;
+            self.cursor_blink_at = Instant::now();
             cx.notify();
             return;
         }
@@ -1880,6 +1938,11 @@ impl Workbench {
         if edited {
             self.last_edit_at = Some(Instant::now());
             self.hover_text = None;
+            self.hover_pos = None;
+            self.hover_word_key = None;
+            self.hover_pending = None;
+            self.hover_card_hovered = false;
+            self.hover_scroll = 0;
             let comp_req = if buf.is_rust() {
                 let (_, np) = word_prefix_at(&buf.lines[buf.cursor_line], buf.cursor_col);
                 let still_matching = filtered_completion_indices(&self.completions, np);
@@ -1915,19 +1978,40 @@ impl Workbench {
     fn execute_overlay_selection(&mut self, cx: &mut Context<Self>) {
         match self.overlay {
             OverlayMode::QuickOpen => {
-                let matches = self.filtered_files();
-                if let Some(entry) = matches.get(self.overlay_index.min(matches.len().saturating_sub(1))) {
-                    let path = entry.path.clone();
+                let (file_q, line_no) = parse_quick_open_query(&self.overlay_query);
+                if file_q.is_empty() && let Some(target_line) = line_no {
+                    if let Some(buf) = &mut self.editor {
+                        buf.cursor_line = target_line.saturating_sub(1).min(buf.lines.len().saturating_sub(1));
+                        buf.cursor_col = 0;
+                        buf.clamp_cursor();
+                        buf.scroll_line = (buf.cursor_line as f32 - 6.0).max(0.0);
+                    }
+                    self.overlay = OverlayMode::None;
+                    return;
+                }
+                let matches = self.filtered_quick_open_items();
+                if let Some(item) = matches.get(self.overlay_index.min(matches.len().saturating_sub(1))) {
+                    let path = item.path.clone();
                     self.open_file(path, cx);
+                    if let Some(target_line) = line_no
+                        && let Some(buf) = &mut self.editor
+                    {
+                        buf.cursor_line = target_line.saturating_sub(1).min(buf.lines.len().saturating_sub(1));
+                        buf.cursor_col = 0;
+                        buf.clamp_cursor();
+                        buf.scroll_line = (buf.cursor_line as f32 - 6.0).max(0.0);
+                    }
                 } else {
                     self.overlay = OverlayMode::None;
                 }
             }
             OverlayMode::CommandPalette => {
                 let cmds = self.filtered_commands();
-                if let Some((_, action)) = cmds.get(self.overlay_index.min(cmds.len().saturating_sub(1))).cloned() {
+                if let Some(cmd) = cmds.get(self.overlay_index.min(cmds.len().saturating_sub(1))).cloned() {
                     self.overlay = OverlayMode::None;
-                    self.run_palette_command(&action, cx);
+                    self.config.push_recent_command(&cmd.action);
+                    self.config.save();
+                    self.run_palette_command(&cmd.action, cx);
                 }
             }
             OverlayMode::Extensions => {
@@ -1992,6 +2076,10 @@ impl Workbench {
                 if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
                     && let Some(p) = &buf.path
                 {
+                    let (ws, we) = word_bounds_at(&buf.lines[buf.cursor_line], buf.cursor_col)
+                        .unwrap_or((buf.cursor_col, buf.cursor_col));
+                    self.hover_word_key = Some((buf.cursor_line, ws, we));
+                    self.hover_pos = Some((buf.cursor_line, buf.cursor_col));
                     client.request_hover(p, buf.cursor_line, buf.cursor_col);
                 }
             }
@@ -2009,47 +2097,111 @@ impl Workbench {
     fn overlay_item_count(&self) -> usize {
         match self.overlay {
             OverlayMode::CommandPalette => self.filtered_commands().len(),
-            OverlayMode::QuickOpen => self.filtered_files().len(),
+            OverlayMode::QuickOpen => self.filtered_quick_open_items().len(),
             OverlayMode::Extensions => self.filtered_extensions().len(),
             OverlayMode::None => 0,
         }
     }
 
-    fn filtered_files(&self) -> Vec<&TreeEntry> {
-        let q = self.overlay_query.to_lowercase();
-        self.tree
-            .iter()
-            .filter(|e| !e.is_dir && (q.is_empty() || e.name.to_lowercase().contains(&q) || e.path.to_string_lossy().to_lowercase().contains(&q)))
-            .collect()
+    fn relative_parent_label(&self, path: &Path) -> String {
+        let parent = path.parent().unwrap_or(path);
+        if let Some(ws) = &self.workspace
+            && let Ok(rel) = parent.strip_prefix(ws)
+        {
+            let s = rel.to_string_lossy();
+            return if s.is_empty() { String::new() } else { s.into_owned() };
+        }
+        parent.to_string_lossy().into_owned()
     }
 
-    fn filtered_commands(&self) -> Vec<(String, String)> {
-        let mut all = vec![
-            ("File: New Untitled File".into(), "new_file".into()),
-            ("File: Open File…".into(), "open_file".into()),
-            ("File: Open Folder…".into(), "open_folder".into()),
-            ("Terminal: Toggle Integrated Terminal (Ctrl+`)".into(), "terminal".into()),
-            ("Terminal: Open External Kitty Window".into(), "terminal_external".into()),
-            ("Rust: Run Active File / Cargo Run (F5)".into(), "run_rust".into()),
-            ("Rust: Cargo Check".into(), "cargo_check".into()),
-            ("Rust: Cargo Test".into(), "cargo_test".into()),
-            ("rust-analyzer: Hover Documentation".into(), "hover".into()),
-            ("rust-analyzer: Go to Definition".into(), "goto_def".into()),
-            ("Editor: Find in File (Ctrl+F)".into(), "find".into()),
-            ("View: Toggle Sidebar (Ctrl+B)".into(), "toggle_sidebar".into()),
-            ("File: Toggle Auto Save".into(), "toggle_auto_save".into()),
-            ("Editor: Toggle Inlay Hints".into(), "toggle_inlay_hints".into()),
-            ("View: Toggle Sticky Scroll".into(), "toggle_sticky".into()),
-            ("View: Zoom In (Ctrl+Shift+=)".into(), "zoom_in".into()),
-            ("View: Zoom Out (Ctrl+Shift+-)".into(), "zoom_out".into()),
-            ("View: Reset Zoom (Ctrl+0)".into(), "zoom_reset".into()),
-            ("Extensions: Browse Themes & LSP".into(), "extensions".into()),
+    fn filtered_quick_open_items(&self) -> Vec<QuickOpenItem> {
+        let (raw_q, line_no) = parse_quick_open_query(&self.overlay_query);
+        let q = raw_q.to_lowercase();
+        if q.is_empty() && line_no.is_some() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &self.config.recent_files {
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let rel_dir = self.relative_parent_label(p);
+            let hay = format!("{name} {rel_dir}").to_lowercase();
+            if q.is_empty() || hay.contains(&q) {
+                seen.insert(p.clone());
+                out.push(QuickOpenItem { path: p.clone(), name, rel_dir, is_recent: true });
+            }
+        }
+        for e in &self.tree {
+            if e.is_dir || seen.contains(&e.path) {
+                continue;
+            }
+            let rel_dir = self.relative_parent_label(&e.path);
+            let hay = format!("{} {rel_dir}", e.name).to_lowercase();
+            if q.is_empty() || hay.contains(&q) {
+                seen.insert(e.path.clone());
+                out.push(QuickOpenItem { path: e.path.clone(), name: e.name.clone(), rel_dir, is_recent: false });
+            }
+        }
+        out
+    }
+
+    fn filtered_commands(&self) -> Vec<PaletteCmd> {
+        let mut all: Vec<(&str, &str, Vec<&str>)> = vec![
+            ("File: New Untitled File", "new_file", vec![]),
+            ("File: Open File…", "open_file", vec![]),
+            ("File: Open Folder…", "open_folder", vec![]),
+            ("Terminal: Toggle Integrated Terminal", "terminal", vec!["Ctrl", "`"]),
+            ("Terminal: Open External Kitty Window", "terminal_external", vec![]),
+            ("Rust: Run Active File / Cargo Run", "run_rust", vec!["F5"]),
+            ("Rust: Cargo Check", "cargo_check", vec![]),
+            ("Rust: Cargo Test", "cargo_test", vec![]),
+            ("rust-analyzer: Hover Documentation", "hover", vec![]),
+            ("rust-analyzer: Go to Definition", "goto_def", vec![]),
+            ("Editor: Find in File", "find", vec!["Ctrl", "F"]),
+            ("View: Toggle Sidebar", "toggle_sidebar", vec!["Ctrl", "B"]),
+            ("File: Toggle Auto Save", "toggle_auto_save", vec![]),
+            ("Editor: Toggle Inlay Hints", "toggle_inlay_hints", vec![]),
+            ("View: Toggle Sticky Scroll", "toggle_sticky", vec![]),
+            ("View: Zoom In", "zoom_in", vec!["Ctrl", "Shift", "="]),
+            ("View: Zoom Out", "zoom_out", vec!["Ctrl", "Shift", "-"]),
+            ("View: Reset Zoom", "zoom_reset", vec!["Ctrl", "0"]),
+            ("Extensions: Browse Themes & LSP", "extensions", vec!["Ctrl", "Shift", "X"]),
         ];
+        let mut cmds: Vec<PaletteCmd> = Vec::new();
+        for (label, action, keys) in all.drain(..) {
+            cmds.push(PaletteCmd {
+                label: label.to_owned(),
+                action: action.to_owned(),
+                keys: keys.into_iter().map(str::to_owned).collect(),
+                is_recent: self.config.recent_commands.iter().any(|r| r == action),
+            });
+        }
         for name in ThemePalette::preset_names() {
-            all.push((format!("Theme: {name}"), format!("theme:{name}")));
+            let action = format!("theme:{name}");
+            let is_recent = self.config.recent_commands.iter().any(|r| r == &action);
+            cmds.push(PaletteCmd {
+                label: format!("Theme: {name}"),
+                action,
+                keys: Vec::new(),
+                is_recent,
+            });
         }
         let q = self.overlay_query.to_lowercase();
-        all.into_iter().filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q)).collect()
+        let mut filtered: Vec<PaletteCmd> = cmds
+            .into_iter()
+            .filter(|c| q.is_empty() || c.label.to_lowercase().contains(&q))
+            .collect();
+        filtered.sort_by_key(|c| {
+            self.config
+                .recent_commands
+                .iter()
+                .position(|r| r == &c.action)
+                .unwrap_or(usize::MAX)
+        });
+        filtered
     }
 
     fn filtered_extensions(&self) -> Vec<&ExtensionInfo> {
@@ -3088,12 +3240,14 @@ impl Workbench {
                     .relative()
                     .w_full()
                     .h(px(line_h))
+                    .cursor_text()
                     .flex()
                     .items_center()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            wb.clear_hover();
                             wb.clear_explorer_inline_edit();
                             wb.context_menu = None;
                             wb.editor_ctx_menu = Some(EditorContextMenu {
@@ -3104,22 +3258,55 @@ impl Workbench {
                         }),
                     )
                     .on_mouse_move(cx.listener(move |wb, ev: &MouseMoveEvent, window, cx| {
-                        if !wb.selecting {
+                        let rel_x = f32::from(ev.position.x) - click_code_left;
+                        if wb.selecting {
+                            wb.clear_hover();
+                            if let Some(b) = &mut wb.editor {
+                                let vis_idx = if rel_x <= 0.0 || move_visual_text.is_empty() {
+                                    0
+                                } else {
+                                    let sl = window.text_system().shape_line(
+                                        SharedString::from(move_visual_text.clone()),
+                                        px(font_sz),
+                                        &move_text_runs,
+                                        None,
+                                    );
+                                    sl.closest_index_for_x(px(rel_x)).min(move_visual_text.len())
+                                };
+                                let mut removed = 0usize;
+                                for &(s, e) in &move_syn_spans {
+                                    if vis_idx >= e {
+                                        removed += e - s;
+                                    } else if vis_idx > s {
+                                        removed += vis_idx - s;
+                                    }
+                                }
+                                b.cursor_line = line_idx;
+                                b.cursor_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
+                                b.clamp_cursor();
+                                cx.notify();
+                            }
                             return;
                         }
-                        let rel_x = f32::from(ev.position.x) - click_code_left;
-                        if let Some(b) = &mut wb.editor {
-                            let vis_idx = if rel_x <= 0.0 || move_visual_text.is_empty() {
-                                0
-                            } else {
-                                let sl = window.text_system().shape_line(
-                                    SharedString::from(move_visual_text.clone()),
-                                    px(font_sz),
-                                    &move_text_runs,
-                                    None,
-                                );
-                                sl.closest_index_for_x(px(rel_x)).min(move_visual_text.len())
-                            };
+                        if wb.overlay != OverlayMode::None || wb.resizing_sidebar || wb.context_menu.is_some() || wb.editor_ctx_menu.is_some() {
+                            return;
+                        }
+                        let Some((path, src_col, bounds)) = wb.editor.as_ref().and_then(|b| {
+                            if !b.is_rust() || rel_x < 0.0 || move_visual_text.is_empty() {
+                                return None;
+                            }
+                            let p = b.path.clone()?;
+                            let sl = window.text_system().shape_line(
+                                SharedString::from(move_visual_text.clone()),
+                                px(font_sz),
+                                &move_text_runs,
+                                None,
+                            );
+                            let line_w = f32::from(sl.width);
+                            if rel_x > line_w + 4.0 {
+                                return None;
+                            }
+                            let vis_idx = sl.closest_index_for_x(px(rel_x)).min(move_visual_text.len());
                             let mut removed = 0usize;
                             for &(s, e) in &move_syn_spans {
                                 if vis_idx >= e {
@@ -3128,9 +3315,32 @@ impl Workbench {
                                     removed += vis_idx - s;
                                 }
                             }
-                            b.cursor_line = line_idx;
-                            b.cursor_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
-                            b.clamp_cursor();
+                            let src_col = vis_idx.saturating_sub(removed).min(b.lines[line_idx].len());
+                            let bnds = word_bounds_at(&b.lines[line_idx], src_col)?;
+                            Some((p, src_col, bnds))
+                        }) else {
+                            let changed = wb.hover_pending.is_some()
+                                || (!wb.hover_card_hovered && (wb.hover_text.is_some() || wb.hover_word_key.is_some()));
+                            wb.hover_pending = None;
+                            if !wb.hover_card_hovered {
+                                wb.hover_text = None;
+                                wb.hover_pos = None;
+                                wb.hover_word_key = None;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                            return;
+                        };
+                        let key = (line_idx, bounds.0, bounds.1);
+                        if wb.hover_word_key != Some(key) {
+                            wb.hover_word_key = Some(key);
+                            wb.hover_pos = Some((line_idx, src_col));
+                            wb.hover_pending = Some((Instant::now(), path, line_idx, src_col));
+                            if !wb.hover_card_hovered {
+                                wb.hover_text = None;
+                                wb.hover_scroll = 0;
+                            }
                             cx.notify();
                         }
                     }))
@@ -3216,6 +3426,7 @@ impl Workbench {
                             wb.output_focused = false;
                             wb.context_menu = None;
                             wb.editor_ctx_menu = None;
+                            wb.clear_hover();
                             wb.clear_explorer_inline_edit();
                             if let Some(p) = wb.editor.as_ref().and_then(|e| e.path.clone()) {
                                 wb.selected_tree_path = Some(p);
@@ -3525,18 +3736,150 @@ impl Workbench {
             )
         });
 
-        let hover_card = self.hover_text.as_ref().map(|text| {
+        let hover_card = self.hover_text.as_ref().filter(|_| self.overlay == OverlayMode::None).map(|text| {
+            let (hline, hcol) = self.hover_pos.unwrap_or((buf.cursor_line, 0));
+            let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= hline).count() as f32 * self.s(18.0);
+            let line_top = top_pad + codelens_above + (hline.saturating_sub(start)) as f32 * line_h;
+            let vp = window.viewport_size();
+            let vp_h = f32::from(vp.height);
+            let sidebar_w = if self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some()) {
+                self.s(self.config.sidebar_width) + 6.0
+            } else {
+                0.0
+            };
+            let editor_w = (f32::from(vp.width) - sidebar_w).max(self.s(320.0));
+            let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
+            let avail_h = (vp_h - self.s(36.0) - bottom_h - self.s(16.0)).max(self.s(120.0));
+            let max_card_h = self.s(320.0).min(avail_h * 0.72);
+            let card_w = self.s(600.0).min((editor_w - gutter_w - self.s(36.0)).max(self.s(260.0)));
+            let top = if line_top + line_h + self.s(4.0) + max_card_h <= vp_h - self.s(36.0) - bottom_h {
+                line_top + line_h + self.s(4.0)
+            } else {
+                (line_top - max_card_h - self.s(4.0)).max(self.s(8.0))
+            };
+            let approx_x = gutter_w + self.s(12.0) + (hcol.min(18) as f32 * self.s(6.5));
+            let left = approx_x.min((editor_w - card_w - self.s(16.0)).max(gutter_w + self.s(12.0))).max(gutter_w + self.s(12.0));
+            let blocks = parse_hover_blocks(text);
+            let scroll_off = self.hover_scroll.min(blocks.len().saturating_sub(1));
+            let mut rendered_blocks: Vec<gpui::AnyElement> = Vec::new();
+            let mut seen_code = false;
+            for (bi, block) in blocks.into_iter().enumerate().skip(scroll_off) {
+                match block {
+                    HoverBlock::Divider => {
+                        rendered_blocks.push(
+                            div()
+                                .w_full()
+                                .h(px(1.0))
+                                .my(px(self.s(2.0)))
+                                .bg(rgba(0xffffff1a))
+                                .into_any_element(),
+                        );
+                    }
+                    HoverBlock::Code(code_lines) => {
+                        let is_module_header = !seen_code
+                            && code_lines.len() == 1
+                            && code_lines[0].contains("::")
+                            && !code_lines[0].contains(' ');
+                        seen_code = true;
+                        let mut code_col = div().flex().flex_col().gap(px(self.s(1.0)));
+                        for cl in code_lines {
+                            if is_module_header {
+                                code_col = code_col.child(
+                                    div()
+                                        .text_size(px(self.s(11.5)))
+                                        .text_color(t.fg_muted)
+                                        .child(cl),
+                                );
+                            } else {
+                                let toks = tokenize_line(&cl);
+                                let mut vis = String::new();
+                                let mut hls: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+                                for tok in toks {
+                                    let s = vis.len();
+                                    vis.push_str(&tok.text);
+                                    let e = vis.len();
+                                    if e > s {
+                                        hls.push((
+                                            s..e,
+                                            HighlightStyle {
+                                                color: Some(self.token_color(tok.kind).into()),
+                                                font_style: if Self::token_is_italic(tok.kind) { Some(FontStyle::Italic) } else { None },
+                                                ..Default::default()
+                                            },
+                                        ));
+                                    }
+                                }
+                                code_col = code_col.child(
+                                    div()
+                                        .text_size(px(self.s(12.0)))
+                                        .font_family(self.config.font_family.clone())
+                                        .text_color(t.fg)
+                                        .child(StyledText::new(SharedString::from(vis)).with_highlights(hls)),
+                                );
+                            }
+                        }
+                        let _ = bi;
+                        rendered_blocks.push(code_col.into_any_element());
+                    }
+                    HoverBlock::Paragraph(para) => {
+                        let (plain, hls) = render_inline_code_runs(&para, t.fg, rgba(0xffffff16));
+                        rendered_blocks.push(
+                            div()
+                                .text_size(px(self.s(12.0)))
+                                .line_height(px(self.s(17.5)))
+                                .text_color(t.fg)
+                                .child(StyledText::new(SharedString::from(plain)).with_highlights(hls))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
             div()
+                .id("lsp-hover-card")
+                .occlude()
                 .absolute()
-                .bottom(px(self.s(14.0)))
-                .left(px(self.s(20.0)))
-                .max_w(px(self.s(540.0)))
-                .p(px(self.s(10.0)))
-                .rounded(px(self.s(8.0)))
+                .top(px(top))
+                .left(px(left))
+                .w(px(card_w))
+                .max_h(px(max_card_h))
+                .overflow_hidden()
+                .px(px(self.s(12.0)))
+                .py(px(self.s(9.0)))
+                .rounded(px(self.s(7.0)))
+                .border_1()
+                .border_color(rgba(0xffffff1a))
                 .bg(t.elevated_bg)
-                .text_size(px(self.s(12.0)))
-                .text_color(t.fg)
-                .child(text.chars().take(360).collect::<String>())
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x00000099).into(),
+                    offset: point(px(0.0), px(10.0)),
+                    blur_radius: px(28.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(self.s(6.0)))
+                .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                    wb.hover_card_hovered = *hovered;
+                    if !*hovered && wb.hover_pending.is_none() {
+                        wb.clear_hover();
+                        cx.notify();
+                    }
+                }))
+                .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                    cx.stop_propagation();
+                    let dy = match ev.delta {
+                        gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                        gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
+                    };
+                    if dy == 0 {
+                        return;
+                    }
+                    wb.hover_scroll = (wb.hover_scroll as isize + dy).max(0) as usize;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(rendered_blocks)
         });
 
         let (comp_pref_start, comp_pref) = {
@@ -3735,6 +4078,7 @@ impl Workbench {
                 if wb.overlay != OverlayMode::None {
                     return;
                 }
+                wb.clear_hover();
                 if let Some(b) = &mut wb.editor {
                     let dy = match ev.delta {
                         gpui::ScrollDelta::Lines(p) => -p.y * 3.0,
@@ -4495,32 +4839,39 @@ impl Workbench {
         }
         let t = &self.theme;
         let vp = window.viewport_size();
-        let card_w = (f32::from(vp.width) * 0.42).clamp(380.0, 680.0);
-        let max_rows = ((f32::from(vp.height) * 0.48) / self.s(30.0)).floor().clamp(5.0, 12.0) as usize;
+        let card_w = (f32::from(vp.width) * 0.44).clamp(440.0, 740.0);
+        let max_rows = ((f32::from(vp.height) * 0.48) / self.s(28.0)).floor().clamp(6.0, 12.0) as usize;
         let placeholder = match self.overlay {
             OverlayMode::CommandPalette => "Type a command…",
-            OverlayMode::QuickOpen => "Search files…",
+            OverlayMode::QuickOpen => "Search files by name (append : to go to line)",
             OverlayMode::Extensions => "Search extensions…",
             OverlayMode::None => "",
+        };
+        let caret = |on: bool| -> Div {
+            if on {
+                div().flex_none().w(px(1.5)).h(px(self.s(14.0))).bg(t.accent)
+            } else {
+                div().flex_none().w(px(1.5)).h(px(self.s(14.0)))
+            }
         };
 
         let mut card = div()
             .id("command-palette-card")
             .w(px(card_w))
-            .p(px(self.s(8.0)))
-            .rounded(px(self.s(10.0)))
+            .p(px(self.s(6.0)))
+            .rounded(px(self.s(9.0)))
             .bg(t.elevated_bg)
             .shadow(vec![BoxShadow {
-                color: rgba(0x00000088).into(),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(36.0),
+                color: rgba(0x00000099).into(),
+                offset: point(px(0.0), px(16.0)),
+                blur_radius: px(40.0),
                 spread_radius: px(0.0),
                 inset: false,
             }])
             .flex()
             .flex_col()
-            .gap(px(self.s(4.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .gap(px(self.s(2.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
                 cx.stop_propagation();
                 let dy = match ev.delta {
@@ -4540,61 +4891,294 @@ impl Workbench {
                     .w_full()
                     .mb(px(self.s(4.0)))
                     .px(px(self.s(10.0)))
-                    .py(px(self.s(7.0)))
+                    .h(px(self.s(32.0)))
                     .rounded(px(self.s(6.0)))
                     .bg(t.input_bg)
-                    .text_size(px(self.s(13.0)))
-                    .text_color(if self.overlay_query.is_empty() { t.fg_muted } else { t.fg })
-                    .child(if self.overlay_query.is_empty() { placeholder.to_owned() } else { format!("{}|", self.overlay_query) }),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(self.s(8.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .text_size(px(self.s(13.0)))
+                            .when(self.overlay == OverlayMode::CommandPalette, |el| {
+                                el.child(div().flex_none().mr(px(self.s(4.0))).text_color(t.fg_muted).child(">"))
+                            })
+                            .map(|el| {
+                                if self.overlay_query.is_empty() {
+                                    el.child(caret(self.cursor_blink_on))
+                                        .child(div().flex_none().whitespace_nowrap().text_color(t.fg_muted).child(placeholder))
+                                } else {
+                                    el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(self.overlay_query.clone()))
+                                        .child(caret(self.cursor_blink_on))
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("overlay-close-btn")
+                            .cursor_pointer()
+                            .flex_none()
+                            .size(px(self.s(20.0)))
+                            .rounded(px(self.s(4.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(self.s(13.0)))
+                            .text_color(t.fg_muted)
+                            .hover(|d| d.bg(t.list_hover).text_color(t.fg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.overlay = OverlayMode::None;
+                                wb.overlay_hovered = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
             );
 
         match self.overlay {
             OverlayMode::CommandPalette => {
                 let cmds = self.filtered_commands();
                 let start = self.overlay_scroll.min(cmds.len().saturating_sub(max_rows));
-                card = card.children(cmds.into_iter().enumerate().skip(start).take(max_rows).map(|(i, (label, action))| {
+                card = card.children(cmds.into_iter().enumerate().skip(start).take(max_rows).map(|(i, cmd)| {
                     let selected = i == self.overlay_index;
+                    let hovered = self.overlay_hovered == Some(i);
+                    let action = cmd.action.clone();
+                    let action_rm = cmd.action.clone();
+                    let is_recent = cmd.is_recent;
                     div()
                         .id(("cmd-row", i))
                         .cursor_pointer()
+                        .h(px(self.s(28.0)))
                         .px(px(self.s(10.0)))
-                        .py(px(self.s(6.0)))
-                        .rounded(px(self.s(6.0)))
-                        .bg(if selected { t.list_active } else { rgba(0x00000000) })
-                        .hover(|d| d.bg(t.list_hover))
-                        .text_size(px(self.s(13.0)))
-                        .text_color(if selected { t.accent } else { t.fg })
-                        .child(label)
-                        .on_click(cx.listener(move |wb, _, _, cx| {
-                            wb.overlay = OverlayMode::None;
-                            wb.run_palette_command(&action, cx);
-                            cx.notify();
-                        }))
-                }));
-            }
-            OverlayMode::QuickOpen => {
-                let files = self.filtered_files();
-                let start = self.overlay_scroll.min(files.len().saturating_sub(max_rows));
-                card = card.children(files.into_iter().enumerate().skip(start).take(max_rows).map(|(i, e)| {
-                    let selected = i == self.overlay_index;
-                    let p = e.path.clone();
-                    div()
-                        .id(("qo-row", i))
-                        .cursor_pointer()
-                        .px(px(self.s(10.0)))
-                        .py(px(self.s(6.0)))
-                        .rounded(px(self.s(6.0)))
+                        .rounded(px(self.s(5.0)))
                         .bg(if selected { t.list_active } else { rgba(0x00000000) })
                         .hover(|d| d.bg(t.list_hover))
                         .flex()
+                        .items_center()
                         .justify_between()
+                        .gap(px(self.s(8.0)))
+                        .on_hover(cx.listener(move |wb, is_h: &bool, _, cx| {
+                            if *is_h {
+                                wb.overlay_hovered = Some(i);
+                                cx.notify();
+                            } else if wb.overlay_hovered == Some(i) {
+                                wb.overlay_hovered = None;
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |wb, _, _, cx| {
-                            wb.open_file(p.clone(), cx);
+                            wb.overlay = OverlayMode::None;
+                            wb.overlay_hovered = None;
+                            wb.config.push_recent_command(&action);
+                            wb.config.save();
+                            wb.run_palette_command(&action, cx);
                             cx.notify();
                         }))
-                        .child(div().text_size(px(self.s(13.0))).text_color(if selected { t.accent } else { t.fg }).child(e.name.clone()))
-                        .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(e.path.display().to_string()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(self.s(12.5)))
+                                .text_color(if selected { t.fg } else { t.fg_muted })
+                                .child(cmd.label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(self.s(6.0)))
+                                .when(!cmd.keys.is_empty(), |el| {
+                                    el.child(
+                                        div().flex().items_center().gap(px(self.s(3.0))).children(cmd.keys.into_iter().map(|k| {
+                                            div()
+                                                .px(px(self.s(5.0)))
+                                                .py(px(self.s(1.0)))
+                                                .rounded(px(self.s(3.0)))
+                                                .bg(rgba(0xffffff12))
+                                                .text_size(px(self.s(10.0)))
+                                                .text_color(t.fg_muted)
+                                                .child(k)
+                                        })),
+                                    )
+                                })
+                                .when(is_recent && (selected || hovered || i == 0), |el| {
+                                    el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child("recently used"))
+                                })
+                                .when(selected || hovered, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("cmd-close", i))
+                                            .cursor_pointer()
+                                            .size(px(self.s(18.0)))
+                                            .rounded(px(self.s(3.0)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(self.s(12.5)))
+                                            .text_color(t.fg_muted)
+                                            .hover(|d| d.bg(rgba(0xffffff18)).text_color(t.fg))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if is_recent {
+                                                    wb.config.remove_recent_command(&action_rm);
+                                                    wb.config.save();
+                                                } else {
+                                                    wb.overlay = OverlayMode::None;
+                                                    wb.overlay_hovered = None;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
+                                }),
+                        )
                 }));
+            }
+            OverlayMode::QuickOpen => {
+                let (file_q, line_no) = parse_quick_open_query(&self.overlay_query);
+                if file_q.is_empty() && let Some(target_line) = line_no {
+                    let cur_name = self.editor.as_ref().map(|e| e.title()).unwrap_or_default();
+                    let total_lines = self.editor.as_ref().map(|e| e.lines.len()).unwrap_or(0);
+                    card = card.child(
+                        div()
+                            .h(px(self.s(28.0)))
+                            .px(px(self.s(10.0)))
+                            .rounded(px(self.s(5.0)))
+                            .bg(t.list_active)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(self.s(12.5)))
+                            .text_color(t.fg)
+                            .child(format!("Go to line {target_line} in {cur_name}"))
+                            .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(format!("1–{total_lines}"))),
+                    );
+                } else {
+                    let active_dirty_path = self.editor.as_ref().filter(|e| e.dirty).and_then(|e| e.path.clone());
+                    let items = self.filtered_quick_open_items();
+                    let start = self.overlay_scroll.min(items.len().saturating_sub(max_rows));
+                    card = card.children(items.into_iter().enumerate().skip(start).take(max_rows).map(|(i, item)| {
+                        let selected = i == self.overlay_index;
+                        let hovered = self.overlay_hovered == Some(i);
+                        let p = item.path.clone();
+                        let p_rm = item.path.clone();
+                        let is_dirty = active_dirty_path.as_ref() == Some(&item.path);
+                        let icon_path = material_icon_path(&item.name, false, false);
+                        div()
+                            .id(("qo-row", i))
+                            .cursor_pointer()
+                            .h(px(self.s(28.0)))
+                            .px(px(self.s(10.0)))
+                            .rounded(px(self.s(5.0)))
+                            .bg(if selected { t.list_active } else { rgba(0x00000000) })
+                            .hover(|d| d.bg(t.list_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(self.s(10.0)))
+                            .on_hover(cx.listener(move |wb, is_h: &bool, _, cx| {
+                                if *is_h {
+                                    wb.overlay_hovered = Some(i);
+                                    cx.notify();
+                                } else if wb.overlay_hovered == Some(i) {
+                                    wb.overlay_hovered = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.open_file(p.clone(), cx);
+                                if let Some(target_line) = line_no
+                                    && let Some(buf) = &mut wb.editor
+                                {
+                                    buf.cursor_line = target_line.saturating_sub(1).min(buf.lines.len().saturating_sub(1));
+                                    buf.cursor_col = 0;
+                                    buf.clamp_cursor();
+                                    buf.scroll_line = (buf.cursor_line as f32 - 6.0).max(0.0);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(self.s(7.0)))
+                                    .overflow_hidden()
+                                    .map(|el| match icon_path {
+                                        Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
+                                        None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child("•")),
+                                    })
+                                    .child(div().flex_none().whitespace_nowrap().text_size(px(self.s(12.5))).text_color(if selected { t.fg } else { t.fg }).child(item.name))
+                                    .when(!item.rel_dir.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(self.s(11.0)))
+                                                .text_color(t.fg_muted)
+                                                .child(item.rel_dir),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(self.s(6.0)))
+                                    .when(item.is_recent && (selected || hovered || i == 0), |el| {
+                                        el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child("recently opened"))
+                                    })
+                                    .when(is_dirty, |el| {
+                                        el.child(div().flex_none().size(px(self.s(6.0))).rounded_full().bg(t.fg))
+                                    })
+                                    .when(selected || hovered, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("qo-close", i))
+                                                .cursor_pointer()
+                                                .size(px(self.s(18.0)))
+                                                .rounded(px(self.s(3.0)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(self.s(12.5)))
+                                                .text_color(t.fg_muted)
+                                                .hover(|d| d.bg(rgba(0xffffff18)).text_color(t.fg))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if item.is_recent {
+                                                        wb.config.remove_recent_file(&p_rm);
+                                                        wb.config.save();
+                                                    } else {
+                                                        wb.overlay = OverlayMode::None;
+                                                        wb.overlay_hovered = None;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        )
+                                    }),
+                            )
+                    }));
+                }
             }
             OverlayMode::Extensions => {
                 let exts = self.filtered_extensions();
@@ -5503,6 +6087,150 @@ impl Focusable for Workbench {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+struct QuickOpenItem {
+    path: PathBuf,
+    name: String,
+    rel_dir: String,
+    is_recent: bool,
+}
+
+#[derive(Clone)]
+struct PaletteCmd {
+    label: String,
+    action: String,
+    keys: Vec<String>,
+    is_recent: bool,
+}
+
+enum HoverBlock {
+    Code(Vec<String>),
+    Paragraph(String),
+    Divider,
+}
+
+fn word_bounds_at(line: &str, col: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let idx = col.min(bytes.len().saturating_sub(1));
+    let is_sym = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'!';
+    let anchor = if is_sym(bytes[idx]) {
+        idx
+    } else if col > 0 && is_sym(bytes[col - 1]) {
+        col - 1
+    } else {
+        return None;
+    };
+    let mut s = anchor;
+    while s > 0 && is_sym(bytes[s - 1]) {
+        s -= 1;
+    }
+    let mut e = anchor + 1;
+    while e < bytes.len() && is_sym(bytes[e]) {
+        e += 1;
+    }
+    Some((s, e))
+}
+
+fn parse_quick_open_query(query: &str) -> (&str, Option<usize>) {
+    let trimmed = query.trim();
+    if let Some((f, l)) = trimmed.rsplit_once(':')
+        && let Ok(n) = l.trim().parse::<usize>()
+        && n > 0
+    {
+        return (f.trim(), Some(n));
+    }
+    (trimmed, None)
+}
+
+fn parse_hover_blocks(md: &str) -> Vec<HoverBlock> {
+    let mut blocks = Vec::new();
+    let mut in_code = false;
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut para_lines: Vec<String> = Vec::new();
+    let flush_para = |para: &mut Vec<String>, out: &mut Vec<HoverBlock>| {
+        if !para.is_empty() {
+            out.push(HoverBlock::Paragraph(para.join(" ")));
+            para.clear();
+        }
+    };
+    for raw in md.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if in_code {
+                in_code = false;
+                if !code_lines.is_empty() {
+                    blocks.push(HoverBlock::Code(std::mem::take(&mut code_lines)));
+                }
+            } else {
+                flush_para(&mut para_lines, &mut blocks);
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_lines.push(raw.to_owned());
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(HoverBlock::Divider);
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_para(&mut para_lines, &mut blocks);
+            continue;
+        }
+        para_lines.push(trimmed.to_owned());
+    }
+    if in_code && !code_lines.is_empty() {
+        blocks.push(HoverBlock::Code(code_lines));
+    }
+    flush_para(&mut para_lines, &mut blocks);
+    blocks
+}
+
+fn render_inline_code_runs(text: &str, fg: Rgba, code_bg: Rgba) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mut plain = String::with_capacity(text.len());
+    let mut hls = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            let mut code = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '`' {
+                    closed = true;
+                    break;
+                }
+                code.push(c);
+            }
+            if closed && !code.is_empty() {
+                let s = plain.len();
+                plain.push(' ');
+                plain.push_str(&code);
+                plain.push(' ');
+                let e = plain.len();
+                hls.push((
+                    s..e,
+                    HighlightStyle {
+                        color: Some(fg.into()),
+                        background_color: Some(code_bg.into()),
+                        ..Default::default()
+                    },
+                ));
+            } else {
+                plain.push('`');
+                plain.push_str(&code);
+            }
+        } else {
+            plain.push(ch);
+        }
+    }
+    (plain, hls)
 }
 
 impl Render for Workbench {

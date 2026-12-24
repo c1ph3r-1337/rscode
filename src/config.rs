@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub terminal: Option<String>,
     pub recent_folders: Vec<PathBuf>,
     pub recent_files: Vec<PathBuf>,
+    pub recent_commands: Vec<String>,
     pub color_overrides: std::collections::HashMap<String, String>,
 }
 
@@ -44,6 +45,7 @@ impl Default for AppConfig {
             terminal: None,
             recent_folders: Vec::new(),
             recent_files: Vec::new(),
+            recent_commands: Vec::new(),
             color_overrides: std::collections::HashMap::new(),
         }
     }
@@ -134,6 +136,20 @@ impl AppConfig {
         self.recent_files.retain(|x| x != &p);
         self.recent_files.insert(0, p);
         self.recent_files.truncate(12);
+    }
+
+    pub fn remove_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|x| x != path);
+    }
+
+    pub fn push_recent_command(&mut self, action: &str) {
+        self.recent_commands.retain(|x| x != action);
+        self.recent_commands.insert(0, action.to_owned());
+        self.recent_commands.truncate(10);
+    }
+
+    pub fn remove_recent_command(&mut self, action: &str) {
+        self.recent_commands.retain(|x| x != action);
     }
 }
 
