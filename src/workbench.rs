@@ -2588,6 +2588,11 @@ impl Workbench {
                 self.config.save();
                 self.status_toast = Some(if self.config.status_bar_visible { "Status Bar: Shown" } else { "Status Bar: Hidden" }.into());
             }
+            "toggle_multi_tab" => {
+                self.config.multi_tab = !self.config.multi_tab;
+                self.config.save();
+                self.status_toast = Some(if self.config.multi_tab { "Tabs: Multiple" } else { "Tabs: Single" }.into());
+            }
             "toggle_auto_save" => {
                 self.config.auto_save = !self.config.auto_save;
                 self.config.save();
@@ -2710,6 +2715,7 @@ impl Workbench {
             ("Editor: Find in File", "find", vec!["Ctrl", "F"]),
             ("View: Toggle Sidebar", "toggle_sidebar", vec!["Ctrl", "B"]),
             ("View: Toggle Status Bar", "toggle_status_bar", vec![]),
+            ("View: Toggle Multiple Tabs", "toggle_multi_tab", vec![]),
             ("File: Toggle Auto Save", "toggle_auto_save", vec![]),
             ("Editor: Toggle Inlay Hints", "toggle_inlay_hints", vec![]),
             ("rust-analyzer: Reload Workspace", "ra_reload_workspace", vec![]),
@@ -5873,6 +5879,9 @@ impl Workbench {
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.config.multi_tab {
+            return None;
+        }
         let tabs = self.buffer_mgr.tab_summaries();
         if tabs.len() < 2 {
             return None;
