@@ -239,7 +239,13 @@ impl Workbench {
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
                     let mut should_notify = is_busy;
-                    if (wb.editor.is_some() || wb.bottom_open) && wb.cursor_blink_at.elapsed() >= Duration::from_millis(530) {
+                    if (wb.editor.is_some()
+                        || wb.bottom_open
+                        || wb.new_item_is_dir.is_some()
+                        || wb.rename_target.is_some()
+                        || wb.ext_search_focused)
+                        && wb.cursor_blink_at.elapsed() >= Duration::from_millis(530)
+                    {
                         wb.cursor_blink_on = !wb.cursor_blink_on;
                         wb.cursor_blink_at = Instant::now();
                         should_notify = true;
@@ -374,6 +380,7 @@ impl Workbench {
                     }
                 }
                 self.editor = Some(buf);
+                self.selected_tree_path = Some(abs.clone());
                 self.last_edit_at = None;
                 self.hover_text = None;
                 self.hovered_diag_line = None;
@@ -588,15 +595,80 @@ impl Workbench {
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
     }
 
+    fn active_create_dir(&self) -> Option<PathBuf> {
+        self.selected_tree_path
+            .as_ref()
+            .map(|p| {
+                if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone())
+                }
+            })
+            .or_else(|| {
+                self.editor
+                    .as_ref()
+                    .and_then(|e| e.path.as_ref())
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| self.workspace.clone())
+    }
+
+    fn clear_explorer_inline_edit(&mut self) -> bool {
+        let had = self.new_item_is_dir.is_some() || self.rename_target.is_some();
+        self.new_item_is_dir = None;
+        self.new_item_parent = None;
+        self.new_item_name.clear();
+        self.rename_target = None;
+        self.rename_name.clear();
+        had
+    }
+
+    /// Returns `(insert_before_tree_idx, depth)` where the inline New File / New Folder row should appear.
+    /// Places the row directly next to the focused file when possible, otherwise at the top of `parent`.
+    fn new_item_slot(&self) -> Option<(usize, usize)> {
+        let parent = self.new_item_parent.as_ref()?;
+        if let Some(sel) = &self.selected_tree_path
+            && !sel.is_dir()
+            && sel.parent() == Some(parent.as_path())
+            && let Some(idx) = self.tree.iter().position(|e| &e.path == sel)
+        {
+            return Some((idx + 1, self.tree[idx].depth));
+        }
+        if self.workspace.as_deref() == Some(parent.as_path()) {
+            return Some((0, 0));
+        }
+        if let Some(idx) = self.tree.iter().position(|e| &e.path == parent) {
+            return Some((idx + 1, self.tree[idx].depth + 1));
+        }
+        Some((0, 0))
+    }
+
     fn start_new_item(&mut self, parent: PathBuf, is_dir: bool) {
-        self.expanded_dirs.insert(parent.clone());
+        let mut anc = Some(parent.as_path());
+        while let Some(d) = anc {
+            self.expanded_dirs.insert(d.to_path_buf());
+            if self.workspace.as_deref() == Some(d) {
+                break;
+            }
+            anc = d.parent();
+        }
         self.new_item_parent = Some(parent);
         self.new_item_is_dir = Some(is_dir);
         self.new_item_name.clear();
         self.rename_target = None;
         self.rename_name.clear();
         self.context_menu = None;
+        self.cursor_blink_on = true;
+        self.cursor_blink_at = Instant::now();
         self.rebuild_tree();
+        if let Some((slot_idx, _)) = self.new_item_slot() {
+            let max_scroll = self.tree.len().saturating_sub(18);
+            if slot_idx < self.tree_scroll || slot_idx >= self.tree_scroll + 18 {
+                self.tree_scroll = slot_idx.saturating_sub(4).min(max_scroll);
+            }
+        }
     }
 
     fn start_rename(&mut self, path: PathBuf) {
@@ -607,6 +679,8 @@ impl Workbench {
         self.new_item_parent = None;
         self.new_item_name.clear();
         self.context_menu = None;
+        self.cursor_blink_on = true;
+        self.cursor_blink_at = Instant::now();
     }
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -3020,6 +3094,7 @@ impl Workbench {
                         MouseButton::Right,
                         cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
+                            wb.clear_explorer_inline_edit();
                             wb.context_menu = None;
                             wb.editor_ctx_menu = Some(EditorContextMenu {
                                 pos_x: f32::from(ev.position.x),
@@ -3141,6 +3216,10 @@ impl Workbench {
                             wb.output_focused = false;
                             wb.context_menu = None;
                             wb.editor_ctx_menu = None;
+                            wb.clear_explorer_inline_edit();
+                            if let Some(p) = wb.editor.as_ref().and_then(|e| e.path.clone()) {
+                                wb.selected_tree_path = Some(p);
+                            }
                             wb.cursor_blink_on = true;
                             wb.cursor_blink_at = Instant::now();
                             cx.notify();
@@ -3262,6 +3341,7 @@ impl Workbench {
                         wb.terminal_focused = false;
                         wb.ext_search_focused = false;
                         wb.context_menu = None;
+                        wb.clear_explorer_inline_edit();
                         if let Some(b) = &mut wb.editor {
                             b.find_focused = true;
                         }
@@ -3290,6 +3370,7 @@ impl Workbench {
                                 wb.terminal_focused = false;
                                 wb.ext_search_focused = false;
                                 wb.context_menu = None;
+                                wb.clear_explorer_inline_edit();
                                 if let Some(b) = &mut wb.editor {
                                     b.find_focused = true;
                                     b.find_select_all = false;
@@ -3871,23 +3952,13 @@ impl Workbench {
                             .items_center()
                             .gap(px(self.s(2.0)))
                             .child(icon_btn("exp-new-file", "new-file.svg").on_click(cx.listener(|wb, _, _, cx| {
-                                let parent = wb
-                                    .selected_tree_path
-                                    .as_ref()
-                                    .map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) })
-                                    .or_else(|| wb.workspace.clone());
-                                if let Some(dir) = parent {
+                                if let Some(dir) = wb.active_create_dir() {
                                     wb.start_new_item(dir, false);
                                 }
                                 cx.notify();
                             })))
                             .child(icon_btn("exp-new-dir", "new-folder.svg").on_click(cx.listener(|wb, _, _, cx| {
-                                let parent = wb
-                                    .selected_tree_path
-                                    .as_ref()
-                                    .map(|p| if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone()) })
-                                    .or_else(|| wb.workspace.clone());
-                                if let Some(dir) = parent {
+                                if let Some(dir) = wb.active_create_dir() {
                                     wb.start_new_item(dir, true);
                                 }
                                 cx.notify();
@@ -3916,91 +3987,100 @@ impl Workbench {
                             }))),
                     ),
             )
-            .when_some(self.new_item_is_dir, |el, is_dir| {
-                let parent_label = self
-                    .new_item_parent
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                el.child(
+            .child({
+                let new_slot = self.new_item_is_dir.and_then(|is_dir| self.new_item_slot().map(|(pos, depth)| (pos, depth, is_dir)));
+                let build_caret = |on: bool| -> Div {
+                    if on {
+                        div().flex_none().w(px(1.5)).h(px(self.s(13.0))).bg(t.accent)
+                    } else {
+                        div().flex_none().w(px(1.5)).h(px(self.s(13.0)))
+                    }
+                };
+                let build_new_item_row = |depth: usize, is_dir: bool| -> gpui::AnyElement {
+                    let preview_name = if self.new_item_name.is_empty() {
+                        if is_dir { "folder" } else { "file" }
+                    } else {
+                        self.new_item_name.as_str()
+                    };
+                    let icon_path = material_icon_path(preview_name, is_dir, false);
+                    let placeholder = if is_dir { "new folder…" } else { "new file…" };
                     div()
-                        .mx(px(self.s(12.0)))
-                        .mb(px(self.s(4.0)))
-                        .px(px(self.s(8.0)))
-                        .py(px(self.s(4.0)))
-                        .rounded(px(self.s(4.0)))
-                        .bg(t.input_bg)
-                        .text_size(px(self.s(12.0)))
-                        .text_color(t.fg)
-                        .child(if self.new_item_name.is_empty() {
-                            match (is_dir, parent_label.is_empty()) {
-                                (true, true) => "folder name…".to_owned(),
-                                (true, false) => format!("new folder in {parent_label}…"),
-                                (false, true) => "file name…".to_owned(),
-                                (false, false) => format!("new file in {parent_label}…"),
-                            }
-                        } else {
-                            format!("{}|", self.new_item_name)
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .id("explorer-tree-scroll")
-                    .flex_1()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|wb, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            wb.context_menu = Some(ExplorerContextMenu {
-                                target: None,
-                                is_dir: true,
-                                pos_x: f32::from(ev.position.x),
-                                pos_y: f32::from(ev.position.y),
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
-                        cx.stop_propagation();
-                        wb.context_menu = None;
-                        let dy = match ev.delta {
-                            gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
-                            gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 22.0).round() as isize,
-                        };
-                        if dy == 0 {
-                            return;
-                        }
-                        let max_scroll = wb.tree.len().saturating_sub(18);
-                        wb.tree_scroll = (wb.tree_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
-                        cx.notify();
-                    }))
-                    .children(self.tree.iter().enumerate().skip(self.tree_scroll).take(48).map(|(idx, entry)| {
-                        let is_active = active_path.as_ref() == Some(&entry.path);
-                        let is_selected = self.selected_tree_path.as_ref() == Some(&entry.path);
-                        let is_ctx_target = self.context_menu.as_ref().and_then(|m| m.target.as_ref()) == Some(&entry.path);
-                        let is_cut = self.file_clipboard.as_ref().is_some_and(|c| c.is_cut && c.path == entry.path);
-                        let is_renaming = self.rename_target.as_ref() == Some(&entry.path);
-                        let gs = git_map.get(&entry.path).copied();
-                        let (dot_color, letter) = match gs {
-                            Some(GitState::Modified) => (Some(t.git_modified), Some("M")),
-                            Some(GitState::Untracked) => (Some(t.git_untracked), Some("U")),
-                            Some(GitState::Added) => (Some(t.git_added), Some("A")),
-                            Some(GitState::Deleted) => (Some(t.git_deleted), Some("D")),
-                            None => (None, None),
-                        };
-                        let name_color = dot_color.unwrap_or(if entry.is_dir { t.fg } else { t.fg_muted });
-                        let path = entry.path.clone();
-                        let path_rc = entry.path.clone();
-                        let is_dir = entry.is_dir;
-                        let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
-                        let icon_path = material_icon_path(&entry.name, is_dir, is_expanded);
-                        let fallback_icon = if is_dir { "▸" } else { "•" };
+                        .id("explorer-inline-new-item")
+                        .h(px(self.s(22.0)))
+                        .pl(px(self.s(14.0 + depth as f32 * 12.0)))
+                        .pr(px(self.s(10.0)))
+                        .flex()
+                        .items_center()
+                        .gap(px(self.s(6.0)))
+                        .bg(t.list_active)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .map(|el| match icon_path {
+                            Some(ip) => el.child(gpui::img(ip).size(px(self.s(15.0))).flex_none()),
+                            None => el.child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(if is_dir { "▸" } else { "•" })),
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(self.s(4.0)))
+                                .h(px(self.s(18.0)))
+                                .rounded(px(self.s(3.0)))
+                                .bg(t.input_bg)
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .text_size(px(self.s(12.0)))
+                                .map(|el| {
+                                    if self.new_item_name.is_empty() {
+                                        el.child(build_caret(self.cursor_blink_on))
+                                            .child(div().flex_none().whitespace_nowrap().text_color(t.fg_muted).child(placeholder))
+                                    } else {
+                                        el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(self.new_item_name.clone()))
+                                            .child(build_caret(self.cursor_blink_on))
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                };
 
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                let start = self.tree_scroll;
+                let end = self.tree.len().min(start + 48);
+                if self.tree.is_empty()
+                    && let Some((_, depth, is_dir)) = new_slot
+                {
+                    rows.push(build_new_item_row(depth, is_dir));
+                }
+                for (idx, entry) in self.tree.iter().enumerate().take(end).skip(start) {
+                    if let Some((pos, depth, is_dir)) = new_slot
+                        && pos == idx
+                    {
+                        rows.push(build_new_item_row(depth, is_dir));
+                    }
+                    let is_active = active_path.as_ref() == Some(&entry.path);
+                    let is_selected = self.selected_tree_path.as_ref() == Some(&entry.path);
+                    let is_ctx_target = self.context_menu.as_ref().and_then(|m| m.target.as_ref()) == Some(&entry.path);
+                    let is_cut = self.file_clipboard.as_ref().is_some_and(|c| c.is_cut && c.path == entry.path);
+                    let is_renaming = self.rename_target.as_ref() == Some(&entry.path);
+                    let gs = git_map.get(&entry.path).copied();
+                    let (dot_color, letter) = match gs {
+                        Some(GitState::Modified) => (Some(t.git_modified), Some("M")),
+                        Some(GitState::Untracked) => (Some(t.git_untracked), Some("U")),
+                        Some(GitState::Added) => (Some(t.git_added), Some("A")),
+                        Some(GitState::Deleted) => (Some(t.git_deleted), Some("D")),
+                        None => (None, None),
+                    };
+                    let name_color = dot_color.unwrap_or(if entry.is_dir { t.fg } else { t.fg_muted });
+                    let path = entry.path.clone();
+                    let path_rc = entry.path.clone();
+                    let path_ck = entry.path.clone();
+                    let is_dir = entry.is_dir;
+                    let is_expanded = is_dir && self.expanded_dirs.contains(&entry.path);
+                    let icon_path = material_icon_path(&entry.name, is_dir, is_expanded);
+                    let fallback_icon = if is_dir { "▸" } else { "•" };
+
+                    rows.push(
                         div()
                             .id(("tree-row", idx))
                             .cursor_pointer()
@@ -4018,6 +4098,7 @@ impl Workbench {
                                 MouseButton::Right,
                                 cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
+                                    wb.clear_explorer_inline_edit();
                                     wb.selected_tree_path = Some(path_rc.clone());
                                     wb.context_menu = Some(ExplorerContextMenu {
                                         target: Some(path_rc.clone()),
@@ -4029,6 +4110,9 @@ impl Workbench {
                                 }),
                             )
                             .on_click(cx.listener(move |wb, _, _, cx| {
+                                if wb.rename_target.as_ref() == Some(&path_ck) {
+                                    return;
+                                }
                                 wb.context_menu = None;
                                 wb.selected_tree_path = Some(path.clone());
                                 if is_dir {
@@ -4055,16 +4139,22 @@ impl Workbench {
                                     })
                                     .child(if is_renaming {
                                         div()
+                                            .id("explorer-inline-rename")
                                             .flex_1()
                                             .min_w_0()
                                             .px(px(self.s(4.0)))
+                                            .h(px(self.s(18.0)))
                                             .rounded(px(self.s(3.0)))
                                             .bg(t.input_bg)
-                                            .text_size(px(self.s(12.0)))
-                                            .text_color(t.fg)
+                                            .flex()
+                                            .items_center()
                                             .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(format!("{}|", self.rename_name))
+                                            .text_size(px(self.s(12.0)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                            .child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(self.rename_name.clone()))
+                                            .child(build_caret(self.cursor_blink_on))
+                                            .into_any_element()
                                     } else {
                                         div()
                                             .flex_1()
@@ -4075,6 +4165,7 @@ impl Workbench {
                                             .text_size(px(self.s(12.5)))
                                             .text_color(name_color)
                                             .child(entry.name.clone())
+                                            .into_any_element()
                                     }),
                             )
                             .when_some(dot_color, |el, c| {
@@ -4084,8 +4175,54 @@ impl Workbench {
                                     div().flex_none().text_size(px(self.s(10.5))).font_weight(gpui::FontWeight::BOLD).text_color(c).child(letter.unwrap_or("")).into_any_element()
                                 })
                             })
-                    })),
-            )
+                            .into_any_element(),
+                    );
+                }
+                if !self.tree.is_empty()
+                    && let Some((pos, depth, is_dir)) = new_slot
+                    && pos == self.tree.len()
+                    && pos >= start
+                    && pos <= start + 48
+                {
+                    rows.push(build_new_item_row(depth, is_dir));
+                }
+
+                div()
+                    .id("explorer-tree-scroll")
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|wb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            wb.clear_explorer_inline_edit();
+                            wb.context_menu = Some(ExplorerContextMenu {
+                                target: None,
+                                is_dir: true,
+                                pos_x: f32::from(ev.position.x),
+                                pos_y: f32::from(ev.position.y),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                        cx.stop_propagation();
+                        wb.context_menu = None;
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                            gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 22.0).round() as isize,
+                        };
+                        if dy == 0 {
+                            return;
+                        }
+                        let max_scroll = wb.tree.len().saturating_sub(18);
+                        wb.tree_scroll = (wb.tree_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
+                        cx.notify();
+                    }))
+                    .children(rows)
+            })
     }
 
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -5420,6 +5557,14 @@ impl Render for Workbench {
             .text_color(t.fg)
             .flex()
             .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|wb, _, _, cx| {
+                    if wb.clear_explorer_inline_edit() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|wb, ev: &MouseMoveEvent, window, cx| {
                 if !wb.resizing_sidebar {
                     return;
