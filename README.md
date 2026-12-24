@@ -1,10 +1,9 @@
 <div align="center">
 
-<img src="assets/rscode-logo.png" alt="RSCode logo" width="112" />
+<img src="assets/banner.png" alt="RSCode — A fast, native Rust code editor built with GPUI" width="880" />
 
-# RSCode
+<br /><br />
 
-**A fast, native Rust code editor built with GPUI.**  
 Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean, minimal UI.
 
 <p>
