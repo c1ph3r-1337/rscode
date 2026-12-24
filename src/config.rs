@@ -30,7 +30,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme: "VS Code Dark Modern".into(),
+            theme: "Default".into(),
             font_family: "SF Pro Rounded".into(),
             font_size: 14.0,
             zoom_level: 0.0,

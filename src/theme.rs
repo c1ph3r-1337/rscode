@@ -50,7 +50,7 @@ pub fn parse_hex(hex: &str) -> Option<Rgba> {
 impl ThemePalette {
     pub fn preset_names() -> &'static [&'static str] {
         &[
-            "VS Code Dark Modern",
+            "Default",
             "Material Ocean Green",
             "Material Theme Ocean",
             "Tokyo Night",
@@ -328,39 +328,39 @@ impl ThemePalette {
                 syn_macro: rgba(0x82aaffff),
                 syn_punct: rgba(0x89ddffff),
             },
-            // Default: official VS Code Dark Modern neutrals with crisp contrast.
+            // Default: warm carbon charcoal with pure RSCode orange palette (zero blue).
             _ => Self {
-                name: "VS Code Dark Modern".into(),
-                editor_bg: rgba(0x1f1f1fff),
-                sidebar_bg: rgba(0x181818ff),
-                panel_bg: rgba(0x181818ff),
-                elevated_bg: rgba(0x252526ff),
-                input_bg: rgba(0x313131ff),
-                border: rgba(0x2b2b2bff),
-                accent: rgba(0x0078d4ff),
-                accent_dim: rgba(0x0078d433),
-                fg: rgba(0xccccccff),
-                fg_muted: rgba(0x9d9d9dff),
-                line_number: rgba(0x6e7681ff),
-                list_hover: rgba(0x2a2d2eff),
-                list_active: rgba(0x04395eff),
-                selection: rgba(0x264f78aa),
-                find_match: rgba(0xea5c0055),
-                find_active: rgba(0x515c6aff),
-                git_modified: rgba(0xe2c08dff),
-                git_untracked: rgba(0x73c991ff),
-                git_added: rgba(0x81b88bff),
-                git_deleted: rgba(0xc74e39ff),
-                diag_error: rgba(0xf14c4cff),
-                diag_warn: rgba(0xcca700ff),
-                syn_keyword: rgba(0x569cd6ff),
-                syn_func: rgba(0xdcdcaaff),
-                syn_string: rgba(0xce9178ff),
-                syn_comment: rgba(0x6a9955ff),
-                syn_type: rgba(0x4ec9b0ff),
-                syn_number: rgba(0xb5cea8ff),
-                syn_macro: rgba(0xdcdcaaff),
-                syn_punct: rgba(0xd4d4d4ff),
+                name: "Default".into(),
+                editor_bg: rgba(0x141210ff),
+                sidebar_bg: rgba(0x0f0d0bff),
+                panel_bg: rgba(0x0f0d0bff),
+                elevated_bg: rgba(0x1c1815ff),
+                input_bg: rgba(0x241e1aff),
+                border: rgba(0x332821ff),
+                accent: rgba(0xf48430ff),
+                accent_dim: rgba(0xf4843033),
+                fg: rgba(0xece6e1ff),
+                fg_muted: rgba(0x9c8c80ff),
+                line_number: rgba(0x5e524aff),
+                list_hover: rgba(0x261f1aff),
+                list_active: rgba(0x362417ff),
+                selection: rgba(0xf4843038),
+                find_match: rgba(0xf4843033),
+                find_active: rgba(0xf4843066),
+                git_modified: rgba(0xe6b566ff),
+                git_untracked: rgba(0xa9c97eff),
+                git_added: rgba(0xa9c97eff),
+                git_deleted: rgba(0xe06c65ff),
+                diag_error: rgba(0xff5a5fff),
+                diag_warn: rgba(0xffb454ff),
+                syn_keyword: rgba(0xf48430ff),
+                syn_func: rgba(0xffb470ff),
+                syn_string: rgba(0xe6c79cff),
+                syn_comment: rgba(0x706359ff),
+                syn_type: rgba(0xffcf86ff),
+                syn_number: rgba(0xf48430ff),
+                syn_macro: rgba(0xff9f5aff),
+                syn_punct: rgba(0xc4a48bff),
             },
         };
         // Apply VS Code colorCustomizations only for the default green theme so preset switching changes all colors cleanly.
@@ -399,10 +399,10 @@ mod tests {
     fn switching_presets_changes_all_core_colors() {
         let overrides = HashMap::new();
         let green = ThemePalette::from_name("Material Ocean Green", &overrides);
-        let dark = ThemePalette::from_name("VS Code Dark Modern", &overrides);
+        let dark = ThemePalette::from_name("Default", &overrides);
         let tokyo = ThemePalette::from_name("Tokyo Night", &overrides);
         let nord = ThemePalette::from_name("Nord", &overrides);
-        assert_eq!(dark.name, "VS Code Dark Modern");
+        assert_eq!(dark.name, "Default");
         assert_ne!(dark.editor_bg, green.editor_bg);
         assert_ne!(green.editor_bg, tokyo.editor_bg);
         assert_ne!(green.accent, tokyo.accent);

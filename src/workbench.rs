@@ -2812,13 +2812,13 @@ impl Workbench {
                 div()
                     .relative()
                     .size(px(logo_sz))
-                    // 3-layer shaded orange RSCode ribbon logo (always orange across all themes).
-                    .child(gpui::svg().path("logo-back.svg").absolute().inset_0().size_full().text_color(rgba(0xde5a28ff)).opacity(0.68))
-                    .child(gpui::svg().path("logo-front.svg").absolute().inset_0().size_full().text_color(rgba(0xe86c2bff)).opacity(0.88))
-                    .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xf48430ff)))
+                    // 3-layer shaded ribbon tinted to the active theme (orange on Default, theme accent elsewhere).
+                    .child(gpui::svg().path("logo-back.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.45))
+                    .child(gpui::svg().path("logo-front.svg").absolute().inset_0().size_full().text_color(t.accent).opacity(0.78))
+                    .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(t.accent))
                     .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xffffff28))),
             )
-            .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(rgba(0xf48430ff)).child("rscode"))
+            .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
             .child(div().text_size(px(self.s(13.5))).text_color(t.fg_muted).child(if has_workspace { "Select any file to begin" } else { "Native GPUI Code Editor • rust-analyzer" }));
 
         if has_workspace {
