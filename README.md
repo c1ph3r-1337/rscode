@@ -185,5 +185,5 @@ Stored at `~/.config/rscode-custom/config.json`:
 ---
 
 <div align="center">
-  <sub>MIT License · Inspired by <a href="https://github.com/rokartur/rscode">rokartur/rscode</a></sub>
+  <sub>MIT License</sub>
 </div>
