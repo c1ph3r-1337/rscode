@@ -38,7 +38,7 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🦀 Rust &amp; LSP Parity</h3>
+      <h3>Rust &amp; LSP Parity</h3>
       <ul>
         <li>Built-in <code>rust-analyzer</code> client with UTF-8 / UTF-16 negotiation, graceful <code>shutdown</code>, <code>$/cancelRequest</code>, and real <code>workspace/configuration</code></li>
         <li>Semantic highlighting with <code>mutable</code>, <code>unsafe</code>, and <code>deprecated</code> modifiers</li>
@@ -48,7 +48,7 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>⚡ Fast Native Editing</h3>
+      <h3>Fast Native Editing</h3>
       <ul>
         <li>GPU-accelerated GPUI rendering with automatic italic font fallback via <code>fc-match</code></li>
         <li>Toggleable <b>Multi-Tab bar</b> and persistent <b>Status Bar</b> (<code>RA</code>/<code>Taplo</code>, error/warn counts, <code>Ln/Col</code>, encoding)</li>
@@ -60,7 +60,7 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>📦 TOML, Crates &amp; Watching</h3>
+      <h3>TOML, Crates &amp; Watching</h3>
       <ul>
         <li>Native TOML 1.0 tokenizer + multi-server Taplo LSP (<code>taplo lsp stdio</code> or local Node <code>dist/server.js --stdio</code> fallback)</li>
         <li>Bounded async <code>Cargo.toml</code> <code>crates.io</code> checker (<code>≤4</code> workers, 24h TTL disk cache, inline upgrade badges)</li>
@@ -68,7 +68,7 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🧭 Navigation, Explorer &amp; Shell</h3>
+      <h3>Navigation, Explorer &amp; Shell</h3>
       <ul>
         <li>Quick Open (<code>Ctrl+P</code>) with Material icons, recents, <code>:line</code> jump, and <code>&gt;</code> Command Palette switch</li>
         <li>Explorer context menu, inline blinking New File/Folder next to focused item, and Git status badges with a scroll-tracking overview indicator</li>
