@@ -2825,8 +2825,8 @@ impl Workbench {
             line_hints.sort_by_key(|(c, _, _)| *c);
             let ghost_col = if ghost_suffix.is_some() { Some(buf.cursor_col.min(line.len())) } else { None };
             let ghost_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.45 };
-            let hint_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.85 };
-            let hint_bg = Some(t.elevated_bg);
+            let hint_color = Rgba { r: t.fg_muted.r, g: t.fg_muted.g, b: t.fg_muted.b, a: 0.72 };
+            let hint_bg: Option<Rgba> = None;
 
             // Compose visual string, highlights, text runs, and synthetic span map (for exact click-to-source mapping).
             let mut visual_text = String::with_capacity(line.len() + 32);
