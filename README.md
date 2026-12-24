@@ -18,6 +18,7 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
 <p>
   <a href="#install"><b>Install</b></a> ·
   <a href="#features">Features</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#extensions--themes">Extensions &amp; Themes</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="#configuration">Config</a> ·
@@ -76,6 +77,14 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
     </td>
   </tr>
 </table>
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="RSCode 0.2.0 benchmark comparing Light and Heavy Rust projects against Zed 1.10.0, rokartur/rscode, and VS Code 1.123.0" width="880" />
+</p>
 
 ---
 

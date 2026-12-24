@@ -1,0 +1,257 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 668" width="880" height="668" role="img" aria-labelledby="title description">
+<title id="title">RSCode 0.2.0 Benchmark — Light vs Heavy Rust Project</title>
+<desc id="description">Measured on AMD Ryzen 9 5980HX (16 threads), 30 GiB RAM, Hyprland 0.57.2 / Wayland. Compares Your RSCode 0.2.0 (GPUI), Zed 1.10.0 (GPUI), rokartur/rscode (Electron 43), and VS Code 1.123.0 (Electron 42) across install size, cold/warm startup, editor RAM, total RAM with rust-analyzer, and idle CPU on both a light Cargo project and a heavy 722,494-LOC workspace.</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px}
+.card{fill:#ffffff;stroke:#d0d7de}
+.panel{fill:#f6f8fa}
+.line{stroke:#d8dee4;stroke-width:1}
+.track{fill:#d1d9e0}
+.heading{font-size:17px;font-weight:600;fill:#1f2328}
+.sub{font-size:11.5px;fill:#59636e}
+.coltitle{font-size:14px;font-weight:600;fill:#1f2328}
+.metric{font-size:11px;font-weight:600;fill:#59636e;letter-spacing:0.3px}
+.lbl{font-size:11.5px;fill:#1f2328}
+.lbl-rs{font-size:11.5px;font-weight:600;fill:#1f2328}
+.val{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;fill:#59636e}
+.val-rs{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;font-weight:600;fill:#d96a12}
+.note{font-size:10.5px;fill:#59636e}
+.pill-light{fill:#dff7e3}
+.pill-light-txt{font-size:10.5px;font-weight:600;fill:#1a7f37}
+.pill-heavy{fill:#fff1e5}
+.pill-heavy-txt{font-size:10.5px;font-weight:600;fill:#bc4c00}
+.b-rs{fill:#f48430}
+.b-zed{fill:#3b82f6}
+.b-rok{fill:#8b5cf6}
+.b-vsc{fill:#6e7781}
+@media(prefers-color-scheme:dark){
+  .card{fill:#0d1117;stroke:#30363d}
+  .panel{fill:#161b22}
+  .line{stroke:#30363d}
+  .track{fill:#21262d}
+  .heading,.coltitle,.lbl,.lbl-rs{fill:#e6edf3}
+  .sub,.metric,.val,.note{fill:#8b949e}
+  .val-rs{fill:#f48430}
+  .pill-light{fill:#1a3622}
+  .pill-light-txt{fill:#3fb950}
+  .pill-heavy{fill:#382214}
+  .pill-heavy-txt{fill:#f48430}
+  .b-zed{fill:#58a6ff}
+  .b-rok{fill:#a371f7}
+  .b-vsc{fill:#6e7681}
+}
+</style>
+<rect class="card" x="0.5" y="0.5" width="879" height="667" rx="10" stroke-width="1"/>
+<path class="panel" d="M10.5 0.5 H869.5 A10 10 0 0 1 879.5 10.5 V90 H0.5 V10.5 A10 10 0 0 1 10.5 0.5 Z"/>
+<line class="line" x1="0" y1="90" x2="880" y2="90"/>
+<text class="heading" x="20" y="30">RSCode Performance Benchmark · Light vs Heavy Rust Project</text>
+<text class="sub" x="860" y="30" text-anchor="end">lower is better ↓</text>
+<text class="sub" x="20" y="50">AMD Ryzen 9 5980HX (16 threads) · 30 GiB RAM · Hyprland 0.57.2 / Wayland · live rust-analyzer</text>
+<rect class="b-rs" x="20" y="64" width="10" height="10" rx="2.5"/>
+<text class="lbl" x="35" y="73">Your RSCode 0.2.0</text>
+<rect class="b-zed" x="180" y="64" width="10" height="10" rx="2.5"/>
+<text class="lbl" x="195" y="73">Zed 1.10.0</text>
+<rect class="b-rok" x="300" y="64" width="10" height="10" rx="2.5"/>
+<text class="lbl" x="315" y="73">rokartur/rscode</text>
+<rect class="b-vsc" x="445" y="64" width="10" height="10" rx="2.5"/>
+<text class="lbl" x="460" y="73">VS Code 1.123.0</text>
+<text class="metric" x="20" y="112">INSTALL SIZE (SHARED · MAIN BINARY IN PARENS)</text>
+<text class="lbl-rs" x="20" y="130">RSCode</text>
+<text class="val-rs" x="218" y="130">24 MB (bin 24 MB)</text>
+<rect class="track" x="20" y="136" width="198" height="9" rx="4.5"/>
+<rect class="b-rs" x="20" y="136" width="6" height="9" rx="4.5"/>
+<text class="lbl" x="234" y="130">Zed</text>
+<text class="val" x="432" y="130">733 MB (bin 337 MB)</text>
+<rect class="track" x="234" y="136" width="198" height="9" rx="4.5"/>
+<rect class="b-zed" x="234" y="136" width="183" height="9" rx="4.5"/>
+<text class="lbl" x="448" y="130">rokartur</text>
+<text class="val" x="646" y="130">457 MB (bin 116 MB)</text>
+<rect class="track" x="448" y="136" width="198" height="9" rx="4.5"/>
+<rect class="b-rok" x="448" y="136" width="114" height="9" rx="4.5"/>
+<text class="lbl" x="662" y="130">VS Code</text>
+<text class="val" x="860" y="130">793 MB (bin 193 MB)</text>
+<rect class="track" x="662" y="136" width="198" height="9" rx="4.5"/>
+<rect class="b-vsc" x="662" y="136" width="198" height="9" rx="4.5"/>
+<line class="line" x1="20" y1="162" x2="860" y2="162"/>
+<line class="line" x1="440" y1="176" x2="440" y2="622"/>
+<text class="coltitle" x="20" y="190">Light Project</text>
+<rect class="pill-light" x="319.5" y="176" width="100.5" height="19" rx="9.5"/>
+<text class="pill-light-txt" x="369.8" y="189" text-anchor="middle">SMALL · CARGO</text>
+<text class="sub" x="20" y="207">src/main.rs + Cargo.toml · settled at t=7–10s</text>
+<text class="metric" x="20" y="232">Startup — Run 1 (cold)</text>
+<text class="lbl-rs" x="20" y="250">Your RSCode</text>
+<rect class="track" x="112" y="242" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="112" y="242" width="51" height="8" rx="4"/>
+<text class="val-rs" x="420" y="250">221 ms</text>
+<text class="lbl" x="20" y="264">Zed</text>
+<rect class="track" x="112" y="256" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="112" y="256" width="146" height="8" rx="4"/>
+<text class="val" x="420" y="264">637 ms</text>
+<text class="lbl" x="20" y="278">rokartur</text>
+<rect class="track" x="112" y="270" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="112" y="270" width="136" height="8" rx="4"/>
+<text class="val" x="420" y="278">591 ms</text>
+<text class="lbl" x="20" y="292">VS Code</text>
+<rect class="track" x="112" y="284" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="112" y="284" width="218" height="8" rx="4"/>
+<text class="val" x="420" y="292">949 ms</text>
+<text class="metric" x="20" y="312">Startup — Run 2 (warm)</text>
+<text class="lbl-rs" x="20" y="330">Your RSCode</text>
+<rect class="track" x="112" y="322" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="112" y="322" width="59" height="8" rx="4"/>
+<text class="val-rs" x="420" y="330">222 ms</text>
+<text class="lbl" x="20" y="344">Zed</text>
+<rect class="track" x="112" y="336" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="112" y="336" width="59" height="8" rx="4"/>
+<text class="val" x="420" y="344">225 ms</text>
+<text class="lbl" x="20" y="358">rokartur</text>
+<rect class="track" x="112" y="350" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="112" y="350" width="129" height="8" rx="4"/>
+<text class="val" x="420" y="358">488 ms</text>
+<text class="lbl" x="20" y="372">VS Code</text>
+<rect class="track" x="112" y="364" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="112" y="364" width="218" height="8" rx="4"/>
+<text class="val" x="420" y="372">825 ms</text>
+<text class="metric" x="20" y="392">Editor-only RAM (RSS)</text>
+<text class="lbl-rs" x="20" y="410">Your RSCode</text>
+<rect class="track" x="112" y="402" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="112" y="402" width="19" height="8" rx="4"/>
+<text class="val-rs" x="420" y="410">147.8 MiB</text>
+<text class="lbl" x="20" y="424">Zed</text>
+<rect class="track" x="112" y="416" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="112" y="416" width="48" height="8" rx="4"/>
+<text class="val" x="420" y="424">384.5 MiB</text>
+<text class="lbl" x="20" y="438">rokartur</text>
+<rect class="track" x="112" y="430" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="112" y="430" width="51" height="8" rx="4"/>
+<text class="val" x="420" y="438">405.2 MiB</text>
+<text class="lbl" x="20" y="452">VS Code</text>
+<rect class="track" x="112" y="444" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="112" y="444" width="218" height="8" rx="4"/>
+<text class="val" x="420" y="452">1,735.4 MiB</text>
+<text class="metric" x="20" y="472">Total RAM incl. LSP (RSS)</text>
+<text class="lbl-rs" x="20" y="490">Your RSCode</text>
+<rect class="track" x="112" y="482" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="112" y="482" width="96" height="8" rx="4"/>
+<text class="val-rs" x="420" y="490">760.4 MiB</text>
+<text class="lbl" x="20" y="504">Zed</text>
+<rect class="track" x="112" y="496" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="112" y="496" width="134" height="8" rx="4"/>
+<text class="val" x="420" y="504">1,068.8 MiB</text>
+<text class="lbl" x="20" y="518">rokartur</text>
+<rect class="track" x="112" y="510" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="112" y="510" width="158" height="8" rx="4"/>
+<text class="val" x="420" y="518">1,259.7 MiB</text>
+<text class="lbl" x="20" y="532">VS Code</text>
+<rect class="track" x="112" y="524" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="112" y="524" width="218" height="8" rx="4"/>
+<text class="val" x="420" y="532">1,735.4 MiB*</text>
+<text class="metric" x="20" y="552">Editor idle CPU (t=7–10s)</text>
+<text class="lbl-rs" x="20" y="570">Your RSCode</text>
+<rect class="track" x="112" y="562" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="112" y="562" width="7" height="8" rx="4"/>
+<text class="val-rs" x="420" y="570">0.99%</text>
+<text class="lbl" x="20" y="584">Zed</text>
+<rect class="track" x="112" y="576" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="112" y="576" width="10" height="8" rx="4"/>
+<text class="val" x="420" y="584">1.32%</text>
+<text class="lbl" x="20" y="598">rokartur</text>
+<rect class="track" x="112" y="590" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="112" y="590" width="17" height="8" rx="4"/>
+<text class="val" x="420" y="598">2.31%</text>
+<text class="lbl" x="20" y="612">VS Code</text>
+<rect class="track" x="112" y="604" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="112" y="604" width="218" height="8" rx="4"/>
+<text class="val" x="420" y="612">29.40%*</text>
+<text class="coltitle" x="460" y="190">Heavy Project</text>
+<rect class="pill-heavy" x="720.5" y="176" width="139.5" height="19" rx="9.5"/>
+<text class="pill-heavy-txt" x="790.2" y="189" text-anchor="middle">722K LOC · 13K FILE</text>
+<text class="sub" x="460" y="207">rscode/native · 1,552 files · 13,034-line window.rs · t=10–13s</text>
+<text class="metric" x="460" y="232">Startup — Run 1</text>
+<text class="lbl-rs" x="460" y="250">Your RSCode</text>
+<rect class="track" x="552" y="242" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="552" y="242" width="55" height="8" rx="4"/>
+<text class="val-rs" x="860" y="250">237 ms</text>
+<text class="lbl" x="460" y="264">Zed</text>
+<rect class="track" x="552" y="256" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="552" y="256" width="62" height="8" rx="4"/>
+<text class="val" x="860" y="264">267 ms</text>
+<text class="lbl" x="460" y="278">rokartur</text>
+<rect class="track" x="552" y="270" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="552" y="270" width="139" height="8" rx="4"/>
+<text class="val" x="860" y="278">599 ms</text>
+<text class="lbl" x="460" y="292">VS Code</text>
+<rect class="track" x="552" y="284" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="552" y="284" width="218" height="8" rx="4"/>
+<text class="val" x="860" y="292">940 ms</text>
+<text class="metric" x="460" y="312">Startup — Run 2 (warm)</text>
+<text class="lbl-rs" x="460" y="330">Your RSCode</text>
+<rect class="track" x="552" y="322" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="552" y="322" width="62" height="8" rx="4"/>
+<text class="val-rs" x="860" y="330">229 ms</text>
+<text class="lbl" x="460" y="344">Zed</text>
+<rect class="track" x="552" y="336" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="552" y="336" width="59" height="8" rx="4"/>
+<text class="val" x="860" y="344">217 ms</text>
+<text class="lbl" x="460" y="358">rokartur</text>
+<rect class="track" x="552" y="350" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="552" y="350" width="132" height="8" rx="4"/>
+<text class="val" x="860" y="358">487 ms</text>
+<text class="lbl" x="460" y="372">VS Code</text>
+<rect class="track" x="552" y="364" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="552" y="364" width="218" height="8" rx="4"/>
+<text class="val" x="860" y="372">804 ms</text>
+<text class="metric" x="460" y="392">Editor-only RAM (RSS)</text>
+<text class="lbl-rs" x="460" y="410">Your RSCode</text>
+<rect class="track" x="552" y="402" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="552" y="402" width="19" height="8" rx="4"/>
+<text class="val-rs" x="860" y="410">174.1 MiB</text>
+<text class="lbl" x="460" y="424">Zed</text>
+<rect class="track" x="552" y="416" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="552" y="416" width="59" height="8" rx="4"/>
+<text class="val" x="860" y="424">536.3 MiB</text>
+<text class="lbl" x="460" y="438">rokartur</text>
+<rect class="track" x="552" y="430" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="552" y="430" width="50" height="8" rx="4"/>
+<text class="val" x="860" y="438">457.7 MiB</text>
+<text class="lbl" x="460" y="452">VS Code</text>
+<rect class="track" x="552" y="444" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="552" y="444" width="218" height="8" rx="4"/>
+<text class="val" x="860" y="452">1,997.4 MiB</text>
+<text class="metric" x="460" y="472">Total RAM incl. LSP (RSS)</text>
+<text class="lbl-rs" x="460" y="490">Your RSCode</text>
+<rect class="track" x="552" y="482" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="552" y="482" width="84" height="8" rx="4"/>
+<text class="val-rs" x="860" y="490">1,113.7 MiB</text>
+<text class="lbl" x="460" y="504">Zed</text>
+<rect class="track" x="552" y="496" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="552" y="496" width="118" height="8" rx="4"/>
+<text class="val" x="860" y="504">1,573.8 MiB</text>
+<text class="lbl" x="460" y="518">rokartur</text>
+<rect class="track" x="552" y="510" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="552" y="510" width="102" height="8" rx="4"/>
+<text class="val" x="860" y="518">1,353.0 MiB</text>
+<text class="lbl" x="460" y="532">VS Code</text>
+<rect class="track" x="552" y="524" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="552" y="524" width="218" height="8" rx="4"/>
+<text class="val" x="860" y="532">2,900.2 MiB</text>
+<text class="metric" x="460" y="552">Editor idle CPU (t=10–13s)</text>
+<text class="lbl-rs" x="460" y="570">Your RSCode</text>
+<rect class="track" x="552" y="562" width="218" height="8" rx="4"/>
+<rect class="b-rs" x="552" y="562" width="73" height="8" rx="4"/>
+<text class="val-rs" x="860" y="570">1.98%</text>
+<text class="lbl" x="460" y="584">Zed</text>
+<rect class="track" x="552" y="576" width="218" height="8" rx="4"/>
+<rect class="b-zed" x="552" y="576" width="60" height="8" rx="4"/>
+<text class="val" x="860" y="584">1.65%</text>
+<text class="lbl" x="460" y="598">rokartur</text>
+<rect class="track" x="552" y="590" width="218" height="8" rx="4"/>
+<rect class="b-rok" x="552" y="590" width="170" height="8" rx="4"/>
+<text class="val" x="860" y="598">4.63%</text>
+<text class="lbl" x="460" y="612">VS Code</text>
+<rect class="track" x="552" y="604" width="218" height="8" rx="4"/>
+<rect class="b-vsc" x="552" y="604" width="218" height="8" rx="4"/>
+<text class="val" x="860" y="612">5.95%</text>
+<line class="line" x1="0" y1="634" x2="880" y2="634"/>
+<text class="note" x="20" y="655">* On the light project, VS Code had not finished spawning rust-analyzer by t=7s (extension host still settling). Other 3 editors settled at 0.00% LSP CPU.</text>
+</svg>
