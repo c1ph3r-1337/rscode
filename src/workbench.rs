@@ -122,6 +122,7 @@ pub struct Workbench {
     completion_navigated: bool,
     code_actions: Vec<CodeActionItem>,
     status_toast: Option<String>,
+    toast_tracked: Option<(String, Instant)>,
     extensions: Vec<ExtensionInfo>,
     header_hovered: bool,
     explorer_hovered: bool,
@@ -210,6 +211,7 @@ impl Workbench {
             completion_navigated: false,
             code_actions: Vec::new(),
             status_toast: None,
+            toast_tracked: None,
             extensions,
             header_hovered: false,
             explorer_hovered: false,
@@ -310,6 +312,22 @@ impl Workbench {
                     {
                         wb.clear_hover();
                         should_notify = true;
+                    }
+                    match wb.status_toast.clone() {
+                        Some(msg) => {
+                            let is_same = wb.toast_tracked.as_ref().is_some_and(|(prev, _)| prev == &msg);
+                            if !is_same {
+                                wb.toast_tracked = Some((msg, Instant::now()));
+                                should_notify = true;
+                            } else if wb.toast_tracked.as_ref().is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4)) {
+                                wb.status_toast = None;
+                                wb.toast_tracked = None;
+                                should_notify = true;
+                            }
+                        }
+                        None => {
+                            wb.toast_tracked = None;
+                        }
                     }
                     if wb.config.auto_save
                         && let Some(at) = wb.last_edit_at
@@ -792,7 +810,7 @@ impl Workbench {
         let updates = self.ext_updates.clone();
         let id_clone = id.clone();
         cx.spawn(async move |this, cx| {
-            let ok = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     let mut cmd = Command::new("code");
@@ -800,26 +818,39 @@ impl Workbench {
                     if action == "update" {
                         cmd.arg("--force");
                     }
-                    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => Ok(()),
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                            let out = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                            let detail = if !err.is_empty() { err } else { out };
+                            Err(detail.lines().last().unwrap_or("unknown error").to_owned())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 wb.ext_busy_msg = None;
-                if ok {
-                    wb.extensions = discover_extensions(&wb.theme.name);
-                    if action == "update" {
-                        updates.lock().unwrap().insert(id.clone(), None);
+                match outcome {
+                    Ok(()) => {
+                        wb.extensions = discover_extensions(&wb.theme.name);
+                        if action == "update" {
+                            updates.lock().unwrap().insert(id.clone(), None);
+                        }
+                        if action == "uninstall" && wb.selected_ext_id.as_deref() == Some(id.as_str()) {
+                            wb.selected_ext_id = None;
+                        }
+                        wb.status_toast = Some(match action {
+                            "install" => format!("Installed {id}"),
+                            "update" => format!("Updated {id}"),
+                            _ => format!("Uninstalled {id}"),
+                        });
                     }
-                    if action == "uninstall" && wb.selected_ext_id.as_deref() == Some(id.as_str()) {
-                        wb.selected_ext_id = None;
+                    Err(err) => {
+                        let short: String = err.chars().take(72).collect();
+                        wb.status_toast = Some(format!("Failed to {action} {id}: {short}"));
                     }
-                    wb.status_toast = Some(match action {
-                        "install" => format!("Installed {id}"),
-                        "update" => format!("Updated {id}"),
-                        _ => format!("Uninstalled {id}"),
-                    });
-                } else {
-                    wb.status_toast = Some(format!("Failed to {action} {id}"));
                 }
                 cx.notify();
             });
@@ -6935,6 +6966,10 @@ fn fetch_openvsx_latest_version(id: &str) -> Option<String> {
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    // Ignore pre-release versions (e.g. rust-analyzer 0.4.x nightly) so stable installs don't show phantom updates.
+    if json.get("preRelease").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return None;
+    }
     json.get("version").and_then(serde_json::Value::as_str).map(str::to_owned)
 }
 
@@ -7359,5 +7394,39 @@ impl Render for Workbench {
             .children(self.render_overlay(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_editor_context_menu(window, cx))
+            .when_some(self.status_toast.clone(), |el, msg| {
+                let bottom_off = if self.bottom_open { self.s(232.0) } else { self.s(14.0) };
+                el.child(
+                    div()
+                        .id("status-toast")
+                        .cursor_pointer()
+                        .absolute()
+                        .bottom(px(bottom_off))
+                        .left(px(self.s(16.0)))
+                        .max_w(px(self.s(460.0)))
+                        .px(px(self.s(12.0)))
+                        .py(px(self.s(7.0)))
+                        .rounded(px(self.s(7.0)))
+                        .border_1()
+                        .border_color(rgba(0xffffff1a))
+                        .bg(t.elevated_bg)
+                        .shadow(vec![BoxShadow {
+                            color: rgba(0x00000088).into(),
+                            offset: point(px(0.0), px(6.0)),
+                            blur_radius: px(18.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }])
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.status_toast = None;
+                            wb.toast_tracked = None;
+                            cx.notify();
+                        }))
+                        .child(msg),
+                )
+            })
     }
 }
