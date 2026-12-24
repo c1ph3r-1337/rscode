@@ -2583,6 +2583,11 @@ impl Workbench {
                 self.config.sidebar_visible = !self.config.sidebar_visible;
                 self.config.save();
             }
+            "toggle_status_bar" => {
+                self.config.status_bar_visible = !self.config.status_bar_visible;
+                self.config.save();
+                self.status_toast = Some(if self.config.status_bar_visible { "Status Bar: Shown" } else { "Status Bar: Hidden" }.into());
+            }
             "toggle_auto_save" => {
                 self.config.auto_save = !self.config.auto_save;
                 self.config.save();
@@ -2704,6 +2709,7 @@ impl Workbench {
             ("rust-analyzer: Go to Definition", "goto_def", vec![]),
             ("Editor: Find in File", "find", vec!["Ctrl", "F"]),
             ("View: Toggle Sidebar", "toggle_sidebar", vec!["Ctrl", "B"]),
+            ("View: Toggle Status Bar", "toggle_status_bar", vec![]),
             ("File: Toggle Auto Save", "toggle_auto_save", vec![]),
             ("Editor: Toggle Inlay Hints", "toggle_inlay_hints", vec![]),
             ("rust-analyzer: Reload Workspace", "ra_reload_workspace", vec![]),
@@ -8032,13 +8038,14 @@ impl Render for Workbench {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(root_row)
-            .child(self.render_status_bar(cx))
+            .when(self.config.status_bar_visible, |el| el.child(self.render_status_bar(cx)))
             .children(self.render_window_title())
             .children(self.render_overlay(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_editor_context_menu(window, cx))
             .when_some(self.status_toast.clone(), |el, msg| {
-                let bottom_off = if self.bottom_open { self.s(254.0) } else { self.s(36.0) };
+                let status_h = if self.config.status_bar_visible { 22.0 } else { 0.0 };
+                let bottom_off = self.s(if self.bottom_open { 232.0 + status_h } else { 14.0 + status_h });
                 el.child(
                     div()
                         .id("status-toast")
