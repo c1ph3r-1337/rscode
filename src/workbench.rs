@@ -120,6 +120,7 @@ pub struct Workbench {
     overlay_scroll: usize,
     overlay_hovered: Option<usize>,
     lsp: Option<Arc<LspClient>>,
+    lsp_starting_root: Option<PathBuf>,
     lsp_status: LspStatus,
     taplo_lsp: Option<Arc<LspClient>>,
     taplo_status: LspStatus,
@@ -225,6 +226,7 @@ impl Workbench {
             overlay_scroll: 0,
             overlay_hovered: None,
             lsp: None,
+            lsp_starting_root: None,
             lsp_status: LspStatus::Idle,
             taplo_lsp: None,
             taplo_status: LspStatus::Idle,
@@ -309,9 +311,6 @@ impl Workbench {
             if target.is_dir() {
                 wb.open_folder(target, cx);
             } else if target.is_file() {
-                if let Some(parent) = target.parent().map(Path::to_path_buf) {
-                    wb.open_folder(parent, cx);
-                }
                 wb.open_file(target, cx);
             }
         }
@@ -469,16 +468,40 @@ impl Workbench {
     }
 
     fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_inner(folder, true, cx);
+    }
+
+    fn open_folder_inner(&mut self, folder: PathBuf, auto_lsp: bool, cx: &mut Context<Self>) {
         let abs = std::fs::canonicalize(&folder).unwrap_or(folder);
         self.expanded_dirs.clear();
         self.expanded_dirs.insert(abs.clone());
         self.workspace = Some(abs.clone());
-        self.watcher = WorkspaceWatcher::start(&abs).ok();
+        self.watcher = None;
         self.config.push_recent_folder(&abs);
         self.config.save();
         self.rebuild_tree();
         self.refresh_git_async(abs.clone(), cx);
-        self.start_lsp_for(abs);
+        let watch_root = abs.clone();
+        cx.spawn(async move |this, cx| {
+            let watcher = cx
+                .background_executor()
+                .spawn({
+                    let r = watch_root.clone();
+                    async move { WorkspaceWatcher::start(&r).ok() }
+                })
+                .await;
+            if let Some(w) = watcher {
+                let _ = this.update(cx, |wb, _| {
+                    if wb.workspace.as_ref() == Some(&watch_root) {
+                        wb.watcher = Some(w);
+                    }
+                });
+            }
+        })
+        .detach();
+        if auto_lsp {
+            self.start_lsp_for(abs, cx);
+        }
     }
 
     fn cached_cargo_root(&self, abs: &Path) -> Option<PathBuf> {
@@ -511,7 +534,7 @@ impl Workbench {
                 if self.workspace.is_none()
                     && let Some(parent) = abs.parent().map(Path::to_path_buf)
                 {
-                    self.open_folder(parent, cx);
+                    self.open_folder_inner(parent, false, cx);
                 }
                 self.config.push_recent_file(&abs);
                 self.config.save();
@@ -530,8 +553,9 @@ impl Workbench {
                     let lsp_root = cargo_root.or_else(|| self.workspace.clone());
                     if let Some(root) = lsp_root
                         && self.lsp.as_ref().is_none_or(|c| c.root != root)
+                        && self.lsp_starting_root.as_ref() != Some(&root)
                     {
-                        self.start_lsp_for(root);
+                        self.start_lsp_for(root, cx);
                     }
                     if let Some(client) = &self.lsp {
                         let text = buf.text();
@@ -583,29 +607,54 @@ impl Workbench {
         self.overlay = OverlayMode::None;
     }
 
-    fn start_lsp_for(&mut self, root: PathBuf) {
+    fn start_lsp_for(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self.config.is_extension_disabled("rust-lang.rust-analyzer") {
             return;
         }
-        if self.lsp.as_ref().is_some_and(|c| c.root == root) {
+        if self.lsp.as_ref().is_some_and(|c| c.root == root)
+            || self.lsp_starting_root.as_ref() == Some(&root)
+        {
             return;
         }
-        self.lsp = None;
-        self.lsp_status = LspStatus::Starting;
-        let path_for_init = self.editor.as_ref().and_then(|e| e.path.clone().map(|p| (p, e.text())));
-        match LspClient::start(&root) {
-            Ok(client) => {
-                if let Some((path, text)) = path_for_init
-                    && path.extension().is_some_and(|e| e == "rs")
-                {
-                    client.did_open(&path, &text);
-                }
-                self.lsp = Some(Arc::new(client));
-            }
-            Err(err) => {
-                self.lsp_status = LspStatus::Error(err);
-            }
+        // Drop any previous LSP client on a background thread so graceful shutdown never blocks UI.
+        if let Some(old) = self.lsp.take() {
+            std::thread::spawn(move || drop(old));
         }
+        self.lsp_starting_root = Some(root.clone());
+        self.lsp_status = LspStatus::Starting;
+        cx.spawn(async move |this, cx| {
+            let spawn_root = root.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { LspClient::start(&spawn_root) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.lsp_starting_root.as_ref() != Some(&root) {
+                    return;
+                }
+                wb.lsp_starting_root = None;
+                match res {
+                    Ok(client) => {
+                        if let Some(buf) = &wb.editor
+                            && let Some(path) = &buf.path
+                            && buf.is_rust()
+                        {
+                            let text = buf.text();
+                            client.did_open(path, &text);
+                            client.request_inlay_hints(path, &text);
+                            client.request_semantic_tokens(path);
+                            wb.hints_refresh_at = Some(Instant::now());
+                        }
+                        wb.lsp = Some(Arc::new(client));
+                    }
+                    Err(err) => {
+                        wb.lsp_status = LspStatus::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_taplo_for(&mut self, root: PathBuf) {
