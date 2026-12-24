@@ -57,6 +57,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("rscode".into()),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("rscode".into()),
                     appears_transparent: true,
