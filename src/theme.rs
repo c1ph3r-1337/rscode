@@ -50,6 +50,7 @@ pub fn parse_hex(hex: &str) -> Option<Rgba> {
 impl ThemePalette {
     pub fn preset_names() -> &'static [&'static str] {
         &[
+            "VS Code Dark Modern",
             "Material Ocean Green",
             "Material Theme Ocean",
             "Tokyo Night",
@@ -294,8 +295,7 @@ impl ThemePalette {
                 syn_macro: rgba(0x56b6c2ff),
                 syn_punct: rgba(0xabb2bfff),
             },
-            // Default: matches user's exact reference screenshot palette (#181f17 / #1b2319 / #99f08e)
-            _ => Self {
+            "Material Ocean Green" => Self {
                 name: "Material Ocean Green".into(),
                 editor_bg: rgba(0x181f17ff),
                 sidebar_bg: rgba(0x1b2319ff),
@@ -327,6 +327,40 @@ impl ThemePalette {
                 syn_number: rgba(0xf78c6cff),
                 syn_macro: rgba(0x82aaffff),
                 syn_punct: rgba(0x89ddffff),
+            },
+            // Default: official VS Code Dark Modern neutrals with crisp contrast.
+            _ => Self {
+                name: "VS Code Dark Modern".into(),
+                editor_bg: rgba(0x1f1f1fff),
+                sidebar_bg: rgba(0x181818ff),
+                panel_bg: rgba(0x181818ff),
+                elevated_bg: rgba(0x252526ff),
+                input_bg: rgba(0x313131ff),
+                border: rgba(0x2b2b2bff),
+                accent: rgba(0x0078d4ff),
+                accent_dim: rgba(0x0078d433),
+                fg: rgba(0xccccccff),
+                fg_muted: rgba(0x9d9d9dff),
+                line_number: rgba(0x6e7681ff),
+                list_hover: rgba(0x2a2d2eff),
+                list_active: rgba(0x04395eff),
+                selection: rgba(0x264f78aa),
+                find_match: rgba(0xea5c0055),
+                find_active: rgba(0x515c6aff),
+                git_modified: rgba(0xe2c08dff),
+                git_untracked: rgba(0x73c991ff),
+                git_added: rgba(0x81b88bff),
+                git_deleted: rgba(0xc74e39ff),
+                diag_error: rgba(0xf14c4cff),
+                diag_warn: rgba(0xcca700ff),
+                syn_keyword: rgba(0x569cd6ff),
+                syn_func: rgba(0xdcdcaaff),
+                syn_string: rgba(0xce9178ff),
+                syn_comment: rgba(0x6a9955ff),
+                syn_type: rgba(0x4ec9b0ff),
+                syn_number: rgba(0xb5cea8ff),
+                syn_macro: rgba(0xdcdcaaff),
+                syn_punct: rgba(0xd4d4d4ff),
             },
         };
         // Apply VS Code colorCustomizations only for the default green theme so preset switching changes all colors cleanly.
@@ -365,8 +399,11 @@ mod tests {
     fn switching_presets_changes_all_core_colors() {
         let overrides = HashMap::new();
         let green = ThemePalette::from_name("Material Ocean Green", &overrides);
+        let dark = ThemePalette::from_name("VS Code Dark Modern", &overrides);
         let tokyo = ThemePalette::from_name("Tokyo Night", &overrides);
         let nord = ThemePalette::from_name("Nord", &overrides);
+        assert_eq!(dark.name, "VS Code Dark Modern");
+        assert_ne!(dark.editor_bg, green.editor_bg);
         assert_ne!(green.editor_bg, tokyo.editor_bg);
         assert_ne!(green.accent, tokyo.accent);
         assert_ne!(tokyo.sidebar_bg, nord.sidebar_bg);

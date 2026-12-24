@@ -49,7 +49,7 @@ RSCode shows **only** extensions and themes that work natively inside the editor
 | `tamasfe.even-better-toml` | Extension | Live `Cargo.toml` `crates.io` version checking & one-click upgrades |
 | `fill-labs.dependi` | Extension | Live `Cargo.toml` `crates.io` version checking & one-click upgrades |
 | `pkief.material-icon-theme` | Extension | File and folder SVG icons in Explorer, titlebar, and Quick Open |
-| 8 Built-in Themes | Theme | `Material Ocean Green`, `Material Theme Ocean`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Rose Pine`, `Gruvbox Dark`, `One Dark Pro` |
+| 9 Built-in Themes | Theme | `VS Code Dark Modern` (default), `Material Ocean Green`, `Material Theme Ocean`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Rose Pine`, `Gruvbox Dark`, `One Dark Pro` |
 
 Clicking any item in the Extensions sidebar opens a VS Code-style detail view in the main pane with **Enable/Disable**, **Check Update / Update**, **Uninstall**, **README**, and installation metadata. Pre-release Open VSX builds are ignored to prevent phantom update badges.
 
