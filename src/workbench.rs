@@ -101,6 +101,7 @@ pub struct Workbench {
     hover_pending: Option<(Instant, PathBuf, usize, usize)>,
     hover_card_hovered: bool,
     hover_scroll: usize,
+    hover_clear_at: Option<Instant>,
     hovered_diag_line: Option<usize>,
     completions: Vec<CompletionItem>,
     completion_index: usize,
@@ -180,6 +181,7 @@ impl Workbench {
             hover_pending: None,
             hover_card_hovered: false,
             hover_scroll: 0,
+            hover_clear_at: None,
             hovered_diag_line: None,
             completions: Vec::new(),
             completion_index: 0,
@@ -272,6 +274,13 @@ impl Workbench {
                         if let Some(client) = &wb.lsp {
                             client.request_hover(&p, line, col);
                         }
+                    }
+                    if !wb.hover_card_hovered
+                        && let Some(at) = wb.hover_clear_at
+                        && at.elapsed() >= Duration::from_millis(320)
+                    {
+                        wb.clear_hover();
+                        should_notify = true;
                     }
                     if wb.config.auto_save
                         && let Some(at) = wb.last_edit_at
@@ -508,6 +517,7 @@ impl Workbench {
                         self.hover_text = Some(text);
                         self.hover_pos = Some((line, col));
                         self.hover_scroll = 0;
+                        self.hover_clear_at = None;
                     }
                 }
                 LspEvent::Completions { items } => {
@@ -632,6 +642,7 @@ impl Workbench {
         self.hover_pending = None;
         self.hover_card_hovered = false;
         self.hover_scroll = 0;
+        self.hover_clear_at = None;
     }
 
     fn active_create_dir(&self) -> Option<PathBuf> {
@@ -1943,6 +1954,7 @@ impl Workbench {
             self.hover_pending = None;
             self.hover_card_hovered = false;
             self.hover_scroll = 0;
+            self.hover_clear_at = None;
             let comp_req = if buf.is_rust() {
                 let (_, np) = word_prefix_at(&buf.lines[buf.cursor_line], buf.cursor_col);
                 let still_matching = filtered_completion_indices(&self.completions, np);
@@ -3282,7 +3294,7 @@ impl Workbench {
                             }
                             return;
                         }
-                        if wb.overlay != OverlayMode::None || wb.resizing_sidebar || wb.context_menu.is_some() || wb.editor_ctx_menu.is_some() {
+                        if wb.overlay != OverlayMode::None || wb.resizing_sidebar || wb.context_menu.is_some() || wb.editor_ctx_menu.is_some() || wb.hover_card_hovered {
                             return;
                         }
                         let Some((path, src_col, bounds)) = wb.editor.as_ref().and_then(|b| {
@@ -3313,28 +3325,31 @@ impl Workbench {
                             let bnds = word_bounds_at(&b.lines[line_idx], src_col)?;
                             Some((p, src_col, bnds))
                         }) else {
-                            let changed = wb.hover_pending.is_some()
-                                || (!wb.hover_card_hovered && (wb.hover_text.is_some() || wb.hover_word_key.is_some()));
                             wb.hover_pending = None;
-                            if !wb.hover_card_hovered {
-                                wb.hover_text = None;
-                                wb.hover_pos = None;
+                            if wb.hover_text.is_some() {
+                                // Grace window so moving the cursor toward the hover card doesn't kill it.
+                                if wb.hover_clear_at.is_none() {
+                                    wb.hover_clear_at = Some(Instant::now());
+                                }
+                            } else {
                                 wb.hover_word_key = None;
-                            }
-                            if changed {
-                                cx.notify();
                             }
                             return;
                         };
                         let key = (line_idx, bounds.0, bounds.1);
-                        if wb.hover_word_key != Some(key) {
+                        if wb.hover_word_key == Some(key) {
+                            wb.hover_clear_at = None;
+                        } else if wb.hover_text.is_some() && wb.hover_pos.is_some_and(|(hl, _)| hl != line_idx) {
+                            // Moving across another line while a hover card is open: start grace timer instead of instantly replacing.
+                            if wb.hover_clear_at.is_none() {
+                                wb.hover_clear_at = Some(Instant::now());
+                            }
+                            wb.hover_pending = Some((Instant::now(), path, line_idx, src_col));
+                        } else {
                             wb.hover_word_key = Some(key);
                             wb.hover_pos = Some((line_idx, src_col));
                             wb.hover_pending = Some((Instant::now(), path, line_idx, src_col));
-                            if !wb.hover_card_hovered {
-                                wb.hover_text = None;
-                                wb.hover_scroll = 0;
-                            }
+                            wb.hover_clear_at = None;
                             cx.notify();
                         }
                     }))
@@ -3442,6 +3457,7 @@ impl Workbench {
                             .pr(px(self.s(10.0)))
                             .flex()
                             .justify_end()
+                            .font_family(SharedString::from(self.config.font_family.clone()))
                             .text_size(px(font_sz - 1.0))
                             .text_color(if is_cursor_line { t.accent } else { t.line_number })
                             .child((line_idx + 1).to_string()),
@@ -3741,104 +3757,141 @@ impl Workbench {
             } else {
                 0.0
             };
-            let editor_w = (f32::from(vp.width) - sidebar_w).max(self.s(320.0));
+            let editor_w = (f32::from(vp.width) - sidebar_w).max(self.s(360.0));
             let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
-            let avail_h = (vp_h - self.s(36.0) - bottom_h - self.s(16.0)).max(self.s(120.0));
-            let max_card_h = self.s(320.0).min(avail_h * 0.72);
-            let card_w = self.s(600.0).min((editor_w - gutter_w - self.s(36.0)).max(self.s(260.0)));
-            let top = if line_top + line_h + self.s(4.0) + max_card_h <= vp_h - self.s(36.0) - bottom_h {
-                line_top + line_h + self.s(4.0)
+            let avail_h = (vp_h - self.s(36.0) - bottom_h - self.s(12.0)).max(self.s(140.0));
+            let max_card_h = (avail_h * 0.68).clamp(self.s(180.0), self.s(520.0));
+            let max_card_w = (editor_w - gutter_w - self.s(32.0)).clamp(self.s(300.0), self.s(820.0));
+            // Flush against the hovered line (zero dead gap!) so the mouse enters the card smoothly.
+            let space_below = (vp_h - self.s(36.0) - bottom_h - (line_top + line_h)).max(0.0);
+            let top = if space_below >= self.s(160.0) || space_below >= line_top {
+                line_top + line_h
             } else {
-                (line_top - max_card_h - self.s(4.0)).max(self.s(8.0))
+                (line_top - max_card_h).max(self.s(4.0))
             };
-            let approx_x = gutter_w + self.s(12.0) + (hcol.min(18) as f32 * self.s(6.5));
-            let left = approx_x.min((editor_w - card_w - self.s(16.0)).max(gutter_w + self.s(12.0))).max(gutter_w + self.s(12.0));
+            let eff_max_h = if top >= line_top + line_h {
+                space_below.clamp(self.s(120.0), max_card_h)
+            } else {
+                (line_top - self.s(4.0)).clamp(self.s(120.0), max_card_h)
+            };
+            let approx_x = gutter_w + self.s(12.0) + (hcol.min(10) as f32 * self.s(6.5));
+            let left = approx_x.min((editor_w - max_card_w - self.s(16.0)).max(gutter_w + self.s(12.0))).max(gutter_w + self.s(12.0));
+
             let blocks = parse_hover_blocks(text);
-            let scroll_off = self.hover_scroll.min(blocks.len().saturating_sub(1));
-            let mut rendered_blocks: Vec<gpui::AnyElement> = Vec::new();
+            enum HoverItem {
+                Header(String),
+                Code(String),
+                Paragraph(String),
+                Divider,
+            }
+            let mut items: Vec<HoverItem> = Vec::new();
             let mut seen_code = false;
-            for (bi, block) in blocks.into_iter().enumerate().skip(scroll_off) {
+            for block in blocks {
                 match block {
-                    HoverBlock::Divider => {
-                        rendered_blocks.push(
-                            div()
-                                .w_full()
-                                .h(px(1.0))
-                                .my(px(self.s(2.0)))
-                                .bg(rgba(0xffffff1a))
-                                .into_any_element(),
-                        );
-                    }
+                    HoverBlock::Divider => items.push(HoverItem::Divider),
                     HoverBlock::Code(code_lines) => {
                         let is_module_header = !seen_code
                             && code_lines.len() == 1
                             && code_lines[0].contains("::")
                             && !code_lines[0].contains(' ');
                         seen_code = true;
-                        let mut code_col = div().flex().flex_col().gap(px(self.s(1.0)));
                         for cl in code_lines {
                             if is_module_header {
-                                code_col = code_col.child(
-                                    div()
-                                        .text_size(px(self.s(11.5)))
-                                        .text_color(t.fg_muted)
-                                        .child(cl),
-                                );
+                                items.push(HoverItem::Header(cl));
                             } else {
-                                let toks = tokenize_line(&cl);
-                                let mut vis = String::new();
-                                let mut hls: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
-                                for tok in toks {
-                                    let s = vis.len();
-                                    vis.push_str(&tok.text);
-                                    let e = vis.len();
-                                    if e > s {
-                                        hls.push((
-                                            s..e,
-                                            HighlightStyle {
-                                                color: Some(self.token_color(tok.kind).into()),
-                                                font_style: if Self::token_is_italic(tok.kind) { Some(FontStyle::Italic) } else { None },
-                                                ..Default::default()
-                                            },
-                                        ));
-                                    }
-                                }
-                                code_col = code_col.child(
-                                    div()
-                                        .text_size(px(self.s(12.0)))
-                                        .font_family(self.config.font_family.clone())
-                                        .text_color(t.fg)
-                                        .child(StyledText::new(SharedString::from(vis)).with_highlights(hls)),
-                                );
+                                items.push(HoverItem::Code(cl));
                             }
                         }
-                        let _ = bi;
-                        rendered_blocks.push(code_col.into_any_element());
                     }
-                    HoverBlock::Paragraph(para) => {
-                        let (plain, hls) = render_inline_code_runs(&para, t.fg, rgba(0xffffff16));
-                        rendered_blocks.push(
-                            div()
-                                .text_size(px(self.s(12.0)))
-                                .line_height(px(self.s(17.5)))
-                                .text_color(t.fg)
-                                .child(StyledText::new(SharedString::from(plain)).with_highlights(hls))
-                                .into_any_element(),
-                        );
-                    }
+                    HoverBlock::Paragraph(para) => items.push(HoverItem::Paragraph(para)),
                 }
             }
+            let total_items = items.len();
+            let max_scroll = total_items.saturating_sub(2);
+            let scroll_off = self.hover_scroll.min(max_scroll);
+            let italic_family = resolve_italic_font_family(&self.config.font_family);
+            let h_font_norm = Font {
+                family: SharedString::from(self.config.font_family.clone()),
+                style: FontStyle::Normal,
+                ..Font::default()
+            };
+            let h_font_ital = Font {
+                family: SharedString::from(italic_family),
+                style: FontStyle::Italic,
+                ..Font::default()
+            };
+
+            let rendered_items: Vec<gpui::AnyElement> = items
+                .into_iter()
+                .skip(scroll_off)
+                .map(|item| match item {
+                    HoverItem::Divider => div().w_full().h(px(1.0)).my(px(self.s(3.0))).bg(rgba(0xffffff1a)).into_any_element(),
+                    HoverItem::Header(h) => div()
+                        .font_family(SharedString::from(self.config.font_family.clone()))
+                        .text_size(px(self.s(11.5)))
+                        .text_color(t.fg_muted)
+                        .child(h)
+                        .into_any_element(),
+                    HoverItem::Code(cl) => {
+                        let toks = tokenize_line(&cl);
+                        let mut vis = String::new();
+                        let mut runs: Vec<TextRun> = Vec::new();
+                        for tok in toks {
+                            if tok.text.is_empty() {
+                                continue;
+                            }
+                            let is_it = Self::token_is_italic(tok.kind);
+                            let col = self.token_color(tok.kind);
+                            vis.push_str(&tok.text);
+                            runs.push(TextRun {
+                                len: tok.text.len(),
+                                font: if is_it { h_font_ital.clone() } else { h_font_norm.clone() },
+                                color: col.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            });
+                        }
+                        div()
+                            .font_family(SharedString::from(self.config.font_family.clone()))
+                            .text_size(px(self.s(12.0)))
+                            .line_height(px(self.s(17.0)))
+                            .text_color(t.fg)
+                            .child(if vis.is_empty() {
+                                StyledText::new(SharedString::from(" "))
+                            } else {
+                                StyledText::new(SharedString::from(vis)).with_runs(runs)
+                            })
+                            .into_any_element()
+                    }
+                    HoverItem::Paragraph(para) => {
+                        let (plain, hls) = render_inline_code_runs(&para, t.fg, rgba(0xffffff16));
+                        div()
+                            .font_family(SharedString::from(self.config.font_family.clone()))
+                            .mt(px(self.s(2.0)))
+                            .text_size(px(self.s(12.0)))
+                            .line_height(px(self.s(17.5)))
+                            .text_color(t.fg)
+                            .child(StyledText::new(SharedString::from(plain)).with_highlights(hls))
+                            .into_any_element()
+                    }
+                })
+                .collect();
+
+            let show_scrollbar = total_items > 4 && (scroll_off > 0 || total_items > 8);
+            let thumb_top_frac = if max_scroll == 0 { 0.0 } else { scroll_off as f32 / max_scroll as f32 };
             div()
                 .id("lsp-hover-card")
                 .occlude()
                 .absolute()
                 .top(px(top))
                 .left(px(left))
-                .w(px(card_w))
-                .max_h(px(max_card_h))
+                .min_w(px(self.s(220.0).min(max_card_w)))
+                .max_w(px(max_card_w))
+                .max_h(px(eff_max_h))
                 .overflow_hidden()
                 .px(px(self.s(12.0)))
-                .py(px(self.s(9.0)))
+                .py(px(self.s(8.0)))
                 .rounded(px(self.s(7.0)))
                 .border_1()
                 .border_color(rgba(0xffffff1a))
@@ -3852,28 +3905,45 @@ impl Workbench {
                 }])
                 .flex()
                 .flex_col()
-                .gap(px(self.s(6.0)))
+                .gap(px(self.s(2.0)))
                 .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
                     wb.hover_card_hovered = *hovered;
-                    if !*hovered && wb.hover_pending.is_none() {
-                        wb.clear_hover();
-                        cx.notify();
+                    if *hovered {
+                        wb.hover_clear_at = None;
+                        wb.hover_pending = None;
+                    } else {
+                        wb.hover_clear_at = Some(Instant::now());
                     }
+                    cx.notify();
                 }))
-                .on_scroll_wheel(cx.listener(|wb, ev: &ScrollWheelEvent, _, cx| {
+                .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
                     cx.stop_propagation();
                     let dy = match ev.delta {
                         gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
-                        gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
+                        gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 20.0).round() as isize,
                     };
                     if dy == 0 {
                         return;
                     }
-                    wb.hover_scroll = (wb.hover_scroll as isize + dy).max(0) as usize;
+                    wb.hover_scroll = (wb.hover_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
                     cx.notify();
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(rendered_blocks)
+                .children(rendered_items)
+                .when(show_scrollbar, |el| {
+                    let bar_h = self.s(36.0);
+                    let track_h = (eff_max_h - self.s(16.0) - bar_h).max(0.0);
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(self.s(3.0)))
+                            .top(px(self.s(8.0) + thumb_top_frac * track_h))
+                            .w(px(3.0))
+                            .h(px(bar_h))
+                            .rounded_full()
+                            .bg(rgba(0xffffff28)),
+                    )
+                })
         });
 
         let (comp_pref_start, comp_pref) = {
