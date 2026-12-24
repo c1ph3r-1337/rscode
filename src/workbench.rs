@@ -17,7 +17,7 @@ use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
 use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
-use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment};
+use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment, tokenize_toml_line};
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -2715,11 +2715,16 @@ impl Workbench {
         out
     }
 
-    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool, bool)> {
+    fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan], is_toml: bool) -> Vec<(String, Rgba, bool, bool, bool)> {
         let t = &self.theme;
         let enhanced_syntax = !self.config.is_extension_disabled("builtin.rust-syntax");
         if sem_spans.is_empty() {
-            return tokenize_line_opts(line, enhanced_syntax)
+            let toks = if is_toml {
+                tokenize_toml_line(line)
+            } else {
+                tokenize_line_opts(line, enhanced_syntax)
+            };
+            return toks
                 .into_iter()
                 .map(|tok| {
                     let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
@@ -3134,7 +3139,7 @@ impl Workbench {
 
             let line_sem = sem_by_line.get(&line_idx).map(Vec::as_slice).unwrap_or(&[]);
             let mut bdepth = bracket_depths.get(line_idx).copied().unwrap_or(0);
-            let tokens = Self::colorize_brackets(self.render_line_tokens(line, line_sem), &mut bdepth);
+            let tokens = Self::colorize_brackets(self.render_line_tokens(line, line_sem, buf.is_toml()), &mut bdepth);
             let mut highlighted_tokens = Self::highlight_find_matches(tokens, line_find_spans, t.find_match, find_active_bg);
             // Overlay selection highlight (`t.selection`) on top of syntax/find highlights.
             if let Some(((sl, sc), (el, ec))) = buf.selection_range()
