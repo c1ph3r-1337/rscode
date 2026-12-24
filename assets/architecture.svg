@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 560" width="900" height="560" role="img" aria-labelledby="title description">
+<title id="title">RSCode Source Architecture</title>
+<desc id="description">Module layout and exact line counts of RSCode 0.2.0 (13,486 total lines of Rust).</desc>
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1f2328}
+.heading{font-size:17px;font-weight:600}
+.sub{font-size:12px;fill:#59636e}
+.sec{font-size:11.5px;font-weight:600;fill:#59636e;letter-spacing:0.3px}
+.mono{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px;fill:#c25100;font-weight:600}
+.mono-m{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;fill:#59636e}
+.row-title{font-size:12.5px;font-weight:600;fill:#1f2328}
+.row-desc{font-size:11.5px;fill:#59636e}
+.key{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;font-size:11px;font-weight:600;fill:#c25100}
+.key-box{fill:#fff4eb;stroke:#f2c9a6;stroke-width:1}
+.tag-a{fill:#d95f02}
+.tag-b{fill:#f28c38}
+.tag-c{fill:#f7b47c}
+.tag-d{fill:#e4c9b2}
+.tag-txt{font-size:10.5px;font-weight:600;fill:#ffffff}
+.tag-txt-d{font-size:10.5px;font-weight:600;fill:#5c3416}
+.track{fill:#f3ebe4}
+.note{font-size:11px;fill:#59636e}
+.sep{stroke:#eaeef2;stroke-width:1}
+.div{stroke:#d0d7de;stroke-width:1}
+</style>
+<rect x="0.5" y="0.5" width="899" height="559" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<path d="M8.5 0.5 H891.5 A8 8 0 0 1 899.5 8.5 V68 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#f6f8fa"/>
+<line class="div" x1="0" y1="68" x2="900" y2="68"/>
+<text class="heading" x="28" y="29">Source Architecture</text>
+<text class="sub" x="872" y="29" text-anchor="end">13,486 LOC total</text>
+<text class="sub" x="28" y="51">22 Rust source files · zero warnings under cargo clippy --all-targets -- -W clippy::all -W clippy::perf</text>
+<text class="sec" x="28" y="94">MODULE</text>
+<text class="sec" x="200" y="94">SIZE (LOC)</text>
+<text class="sec" x="342" y="94">RESPONSIBILITY</text>
+<line class="div" x1="28" y1="103" x2="872" y2="103"/>
+<text class="mono" x="28" y="126">src/workbench.rs</text>
+<rect class="track" x="200" y="117" width="80" height="8" rx="3"/>
+<rect class="tag-a" x="200" y="117" width="80" height="8" rx="3"/>
+<text class="mono-m" x="326" y="126" text-anchor="end">8,161</text>
+<text class="row-desc" x="342" y="126">Layout, editor rendering, hover card, palettes, Explorer, Extensions, panels, Status Bar, tabs</text>
+<line class="sep" x1="28" y1="139" x2="872" y2="139"/>
+<text class="mono" x="28" y="162">src/lsp/</text>
+<rect class="track" x="200" y="153" width="80" height="8" rx="3"/>
+<rect class="tag-b" x="200" y="153" width="17" height="8" rx="3"/>
+<text class="mono-m" x="326" y="162" text-anchor="end">1,705</text>
+<text class="row-desc" x="342" y="162">Multi-server LSP: client, encoding, transport, types, rust_analyzer, taplo, manager</text>
+<line class="sep" x1="28" y1="175" x2="872" y2="175"/>
+<text class="mono" x="28" y="198">src/editor/</text>
+<rect class="track" x="200" y="189" width="80" height="8" rx="3"/>
+<rect class="tag-b" x="200" y="189" width="12" height="8" rx="3"/>
+<text class="mono-m" x="326" y="198" text-anchor="end">1,234</text>
+<text class="row-desc" x="342" y="198">buffer.rs (editing, smart pairs, undo/redo, caches, Finder) · tabs.rs (BufferManager)</text>
+<line class="sep" x1="28" y1="211" x2="872" y2="211"/>
+<text class="mono" x="28" y="234">src/syntax/</text>
+<rect class="track" x="200" y="225" width="80" height="8" rx="3"/>
+<rect class="tag-c" x="200" y="225" width="9" height="8" rx="3"/>
+<text class="mono-m" x="326" y="234" text-anchor="end">918</text>
+<text class="row-desc" x="342" y="234">rust.rs (tokenizer, string escapes, local let hints, scopes) · toml.rs (TOML 1.0)</text>
+<line class="sep" x1="28" y1="247" x2="872" y2="247"/>
+<text class="mono" x="28" y="270">src/theme.rs</text>
+<rect class="track" x="200" y="261" width="80" height="8" rx="3"/>
+<rect class="tag-c" x="200" y="261" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="270" text-anchor="end">426</text>
+<text class="row-desc" x="342" y="270">9 built-in color themes and VS Code hex color overrides</text>
+<line class="sep" x1="28" y1="283" x2="872" y2="283"/>
+<text class="mono" x="28" y="306">src/crates.rs</text>
+<rect class="track" x="200" y="297" width="80" height="8" rx="3"/>
+<rect class="tag-c" x="200" y="297" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="306" text-anchor="end">348</text>
+<text class="row-desc" x="342" y="306">Bounded Cargo.toml parser, semver compare, async crates.io lookup (24h TTL cache)</text>
+<line class="sep" x1="28" y1="319" x2="872" y2="319"/>
+<text class="mono" x="28" y="342">src/config.rs</text>
+<rect class="track" x="200" y="333" width="80" height="8" rx="3"/>
+<rect class="tag-d" x="200" y="333" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="342" text-anchor="end">259</text>
+<text class="row-desc" x="342" y="342">Persistent config, recents, disabled extensions, terminal resolution</text>
+<line class="sep" x1="28" y1="355" x2="872" y2="355"/>
+<text class="mono" x="28" y="378">src/git.rs</text>
+<rect class="track" x="200" y="369" width="80" height="8" rx="3"/>
+<rect class="tag-d" x="200" y="369" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="378" text-anchor="end">139</text>
+<text class="row-desc" x="342" y="378">Git status scanner and -U0 diff hunk parser</text>
+<line class="sep" x1="28" y1="391" x2="872" y2="391"/>
+<text class="mono" x="28" y="414">src/security.rs</text>
+<rect class="track" x="200" y="405" width="80" height="8" rx="3"/>
+<rect class="tag-d" x="200" y="405" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="414" text-anchor="end">133</text>
+<text class="row-desc" x="342" y="414">Strict validation guards (crate names, extension IDs, URLs, delete/symlink safety)</text>
+<line class="sep" x1="28" y1="427" x2="872" y2="427"/>
+<text class="mono" x="28" y="450">src/watcher.rs</text>
+<rect class="track" x="200" y="441" width="80" height="8" rx="3"/>
+<rect class="tag-d" x="200" y="441" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="450" text-anchor="end">85</text>
+<text class="row-desc" x="342" y="450">notify-backed recursive watcher emitting workspace/didChangeWatchedFiles</text>
+<line class="sep" x1="28" y1="463" x2="872" y2="463"/>
+<text class="mono" x="28" y="486">src/main.rs</text>
+<rect class="track" x="200" y="477" width="80" height="8" rx="3"/>
+<rect class="tag-d" x="200" y="477" width="4" height="8" rx="3"/>
+<text class="mono-m" x="326" y="486" text-anchor="end">78</text>
+<text class="row-desc" x="342" y="486">Entry point, GPUI window setup, Wayland app_id, embedded SVG assets</text>
+<line stroke="#d8dee4" stroke-width="1" x1="0" y1="522" x2="900" y2="522"/>
+<text class="note" x="28" y="545">35 unit tests covering editor, LSP framing/encoding/config, syntax (Rust + TOML), crates, git, security, and watcher.</text>
+</svg>

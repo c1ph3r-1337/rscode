@@ -89,16 +89,9 @@ Zero Electron overhead · First-class `rust-analyzer` & TOML/Taplo LSP · Clean,
 
 ## Extensions & Themes
 
-RSCode lists **only** native extensions and built-in themes (no Node/Electron extension host):
-
-| ID | Type | Capability |
-| --- | --- | --- |
-| `builtin.rust-syntax` | Built-in | Toggleable enhanced Rust grammar (lifetimes, escaped chars, byte/raw strings, `Self`, `ALL_CAPS` constants, `dyn`/`do`/`try`/`yield`) |
-| `rust-lang.rust-analyzer` | Extension | Full LSP (semantic tokens, inlay hints, hover, completions, diagnostics, code actions, definition, references, formatting) |
-| `tamasfe.even-better-toml` | Extension | Native TOML 1.0 tokenizer + Taplo LSP (`taplo lsp stdio` or Node `dist/server.js --stdio` fallback when available) |
-| `fill-labs.dependi` | Extension | Built-in `src/crates.rs` live `Cargo.toml` `crates.io` checker & one-click upgrades |
-| `pkief.material-icon-theme` | Extension | File and folder SVG icons across Explorer, titlebar, and Quick Open |
-| 9 Built-in Themes | Theme | `Default` (dark charcoal + orange), `Material Ocean Green`, `Material Theme Ocean`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Rose Pine`, `Gruvbox Dark`, `One Dark Pro` |
+<p align="center">
+  <img src="assets/extensions.svg" alt="RSCode native extensions and 9 built-in themes" width="900" />
+</p>
 
 > Clicking any item opens a VS Code-style detail pane with **Enable/Disable**, **Check Update / Update** (pre-release Open VSX builds filtered out), **Uninstall**, **README**, and installation metadata.
 
@@ -106,23 +99,9 @@ RSCode lists **only** native extensions and built-in themes (no Node/Electron ex
 
 ## Shortcuts
 
-| Shortcut | Action |
-| --- | --- |
-| `Ctrl+Shift+P` | Command Palette (or `Ctrl+P` → `>`) |
-| `Ctrl+P` | Quick Open (`:line` to jump, `>` for commands) |
-| `Ctrl+Shift+X` / `Ctrl+Shift+E` | Extensions & Themes / Explorer sidebar |
-| `Ctrl+B` | Toggle sidebar |
-| `Ctrl+F` (`F3` / `Shift+F3`) | Find in file (next / previous) |
-| `Ctrl+.` | Code Actions popup (quick fixes) |
-| `F12` / `Shift+F12` | Go to Definition / Find References |
-| `Shift+Alt+F` | Format document (`rustfmt` / Taplo) |
-| `Ctrl+\`` | Toggle integrated terminal & bottom panel |
-| `F5` | Run active Rust file / Cargo target |
-| `Ctrl+S` | Save (Auto Save enabled by default) |
-| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo |
-| `Ctrl+/` · `Ctrl+D` | Toggle comment · Duplicate line |
-| `Ctrl+Shift+=` / `Ctrl+Shift+-` / `Ctrl+0` | Zoom in / out / reset |
-| `F2` | Rename selected Explorer item |
+<p align="center">
+  <img src="assets/shortcuts.svg" alt="RSCode keyboard shortcuts" width="900" />
+</p>
 
 <details>
 <summary><b>View toggles in Command Palette</b></summary>
@@ -176,19 +155,9 @@ Stored at `~/.config/rscode-custom/config.json`:
 
 ## Architecture
 
-| Path | Responsibility |
-| --- | --- |
-| [`src/main.rs`](src/main.rs) | Entry point, GPUI window setup, Wayland `app_id`, embedded SVG assets |
-| [`src/workbench.rs`](src/workbench.rs) | Layout, editor rendering, hover card, palettes, Explorer, Extensions, bottom panels, Status Bar, tab bar, toast |
-| [`src/editor/`](src/editor/) | `buffer.rs` (buffer, editing, smart pairs, undo/redo, revision caches, Finder) · `tabs.rs` (`BufferManager`) |
-| [`src/lsp/`](src/lsp/) | Multi-server LSP (`client.rs`, `encoding.rs`, `transport.rs`, `types.rs`, `rust_analyzer.rs`, `taplo.rs`, `manager.rs`) |
-| [`src/syntax/`](src/syntax/) | `rust.rs` (full-line tokenizer, string escapes/placeholders, local `let` hints, scopes) · `toml.rs` (TOML 1.0) |
-| [`src/watcher.rs`](src/watcher.rs) | `notify`-backed recursive workspace watcher for `didChangeWatchedFiles` |
-| [`src/security.rs`](src/security.rs) | Strict validation guards (crate names, extension IDs, URLs, delete/symlink safety) |
-| [`src/crates.rs`](src/crates.rs) | Bounded `Cargo.toml` parser, semver comparator, async `crates.io` lookup with 24h TTL cache |
-| [`src/git.rs`](src/git.rs) | Git status scanner and `-U0` diff hunk parser |
-| [`src/theme.rs`](src/theme.rs) | Built-in color themes and VS Code hex color overrides |
-| [`src/config.rs`](src/config.rs) | Persistent config, recents, disabled extensions, terminal resolution |
+<p align="center">
+  <img src="assets/architecture.svg" alt="RSCode source architecture and module line counts" width="900" />
+</p>
 
 ---
 
