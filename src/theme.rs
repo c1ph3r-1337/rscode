@@ -363,6 +363,16 @@ impl ThemePalette {
                 syn_punct: rgba(0xc4a48bff),
             },
         };
+        // Keep the agreed Material Ocean Rust syntax colors consistent across every theme
+        // so switching themes changes UI chrome/background/accent without scrambling code colors.
+        t.syn_keyword = rgba(0xc792eaff);
+        t.syn_func = rgba(0x82aaffff);
+        t.syn_string = rgba(0xc3e88dff);
+        t.syn_type = rgba(0xffcb6bff);
+        t.syn_number = rgba(0xf78c6cff);
+        t.syn_macro = rgba(0x82aaffff);
+        t.syn_punct = rgba(0x89ddffff);
+
         // Apply VS Code colorCustomizations only for the default green theme so preset switching changes all colors cleanly.
         if t.name == "Material Ocean Green" && !overrides.is_empty() {
             let apply = |key: &str, slot: &mut Rgba| {
@@ -407,5 +417,10 @@ mod tests {
         assert_ne!(green.editor_bg, tokyo.editor_bg);
         assert_ne!(green.accent, tokyo.accent);
         assert_ne!(tokyo.sidebar_bg, nord.sidebar_bg);
+        assert_eq!(dark.syn_func, green.syn_func);
+        assert_eq!(tokyo.syn_string, green.syn_string);
+        assert_eq!(nord.syn_type, green.syn_type);
+        assert_eq!(dark.syn_number, green.syn_number);
+        assert_eq!(dark.syn_punct, green.syn_punct);
     }
 }
