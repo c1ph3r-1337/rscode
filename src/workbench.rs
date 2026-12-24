@@ -3098,13 +3098,22 @@ impl Workbench {
     fn render_greeter(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = &self.theme;
         let vp = window.viewport_size();
-        let logo_sz = (f32::from(vp.width).min(f32::from(vp.height)) * 0.14).clamp(64.0, 156.0);
+        let vp_h = f32::from(vp.height);
+        let compact = vp_h < 720.0;
+        let logo_sz = (f32::from(vp.width).min(vp_h) * if compact { 0.115 } else { 0.14 }).clamp(56.0, 140.0);
+        let outer_gap = self.s(if compact { 14.0 } else { 22.0 });
+        let btn_py = self.s(if compact { 7.0 } else { 9.0 });
+        let card_pad = self.s(if compact { 12.0 } else { 16.0 });
+        let row_py = self.s(if compact { 3.5 } else { 5.0 });
+        let card_gap = self.s(if compact { 4.0 } else { 7.0 });
+        let max_dirs: usize = if vp_h < 560.0 { 1 } else if compact { 2 } else { 4 };
+        let max_files: usize = if vp_h < 560.0 { 2 } else if compact { 3 } else { 4 };
         let btn = |id: &'static str, label: &'static str, accent: bool| {
             div()
                 .id(id)
                 .cursor_pointer()
                 .px(px(self.s(18.0)))
-                .py(px(self.s(9.0)))
+                .py(px(btn_py))
                 .rounded(px(self.s(8.0)))
                 .bg(if accent { t.accent } else { t.elevated_bg })
                 .text_size(px(self.s(13.0)))
@@ -3121,7 +3130,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(self.s(10.0)))
+            .gap(px(self.s(if compact { 6.0 } else { 10.0 })))
             .child(
                 div()
                     .relative()
@@ -3132,12 +3141,14 @@ impl Workbench {
                     .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(t.accent))
                     .child(gpui::svg().path("logo-fold.svg").absolute().inset_0().size_full().text_color(rgba(0xffffff28))),
             )
-            .child(div().text_size(px(self.s(30.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
-            .child(div().text_size(px(self.s(13.5))).text_color(t.fg_muted).child(if has_workspace { "Select any file to begin" } else { "Native GPUI Code Editor • rust-analyzer" }));
+            .child(div().text_size(px(self.s(if compact { 25.0 } else { 30.0 }))).font_weight(gpui::FontWeight::BOLD).text_color(t.accent).child("rscode"))
+            .child(div().text_size(px(self.s(if compact { 12.5 } else { 13.5 }))).text_color(t.fg_muted).child(if has_workspace { "Select any file to begin" } else { "Native GPUI Code Editor • rust-analyzer" }));
 
         if has_workspace {
             return div()
                 .flex_1()
+                .min_h_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -3148,11 +3159,15 @@ impl Workbench {
 
         div()
             .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .px(px(self.s(16.0)))
+            .py(px(self.s(12.0)))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(self.s(24.0)))
+            .gap(px(outer_gap))
             .bg(t.editor_bg)
             .child(watermark)
             .child(
@@ -3176,14 +3191,14 @@ impl Workbench {
                 el.child(
                     div()
                         .w(px(self.s(460.0)))
-                        .p(px(self.s(16.0)))
+                        .p(px(card_pad))
                         .rounded(px(self.s(10.0)))
                         .bg(t.sidebar_bg)
                         .flex()
                         .flex_col()
-                        .gap(px(self.s(8.0)))
+                        .gap(px(card_gap))
                         .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg_muted).child("RECENT"))
-                        .children(recent_folders.into_iter().take(4).enumerate().map(|(i, p)| {
+                        .children(recent_folders.into_iter().take(max_dirs).enumerate().map(|(i, p)| {
                             let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                             let full = p.display().to_string();
                             let open = p.clone();
@@ -3191,7 +3206,7 @@ impl Workbench {
                                 .id(("recent-dir", i))
                                 .cursor_pointer()
                                 .px(px(self.s(8.0)))
-                                .py(px(self.s(5.0)))
+                                .py(px(row_py))
                                 .rounded(px(self.s(6.0)))
                                 .hover(|d| d.bg(t.list_hover))
                                 .flex()
@@ -3204,14 +3219,14 @@ impl Workbench {
                                 .child(div().text_size(px(self.s(13.0))).text_color(t.accent).child(label))
                                 .child(div().text_size(px(self.s(11.0))).text_color(t.fg_muted).child(full))
                         }))
-                        .children(recent_files.into_iter().take(4).enumerate().map(|(i, p)| {
+                        .children(recent_files.into_iter().take(max_files).enumerate().map(|(i, p)| {
                             let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
                             let open = p.clone();
                             div()
                                 .id(("recent-file", i))
                                 .cursor_pointer()
                                 .px(px(self.s(8.0)))
-                                .py(px(self.s(5.0)))
+                                .py(px(row_py))
                                 .rounded(px(self.s(6.0)))
                                 .hover(|d| d.bg(t.list_hover))
                                 .on_click(cx.listener(move |wb, _, _, cx| {
@@ -3224,7 +3239,7 @@ impl Workbench {
             })
             .child(
                 div()
-                    .text_size(px(self.s(12.0)))
+                    .text_size(px(self.s(if compact { 11.0 } else { 12.0 })))
                     .text_color(t.fg_muted)
                     .child("Ctrl+Shift+P Commands  •  Ctrl+P Files  •  Ctrl+Shift+X Extensions  •  Ctrl+` Terminal  •  Ctrl+± Zoom"),
             )
