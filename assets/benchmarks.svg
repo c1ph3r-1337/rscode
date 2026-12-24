@@ -3,43 +3,27 @@
 <desc id="description">Measured on AMD Ryzen 9 5980HX (16 threads), 30 GiB RAM, Hyprland 0.57.2 / Wayland. Compares Your RSCode 0.2.0 (GPUI), Zed 1.10.0 (GPUI), rokartur/rscode (Electron 43), and VS Code 1.123.0 (Electron 42) across install size, cold/warm startup, editor RAM, total RAM with rust-analyzer, and idle CPU on both a light Cargo project and a heavy 722,494-LOC workspace.</desc>
 <style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:12px}
-.card{fill:#ffffff;stroke:#d0d7de}
-.panel{fill:#f6f8fa}
-.line{stroke:#d8dee4;stroke-width:1}
-.track{fill:#d1d9e0}
-.heading{font-size:17px;font-weight:600;fill:#1f2328}
-.sub{font-size:11.5px;fill:#59636e}
-.coltitle{font-size:14px;font-weight:600;fill:#1f2328}
-.metric{font-size:11px;font-weight:600;fill:#59636e;letter-spacing:0.3px}
-.lbl{font-size:11.5px;fill:#1f2328}
-.lbl-rs{font-size:11.5px;font-weight:600;fill:#1f2328}
-.val{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;fill:#59636e}
-.val-rs{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;font-weight:600;fill:#d96a12}
-.note{font-size:10.5px;fill:#59636e}
-.pill-light{fill:#dff7e3}
-.pill-light-txt{font-size:10.5px;font-weight:600;fill:#1a7f37}
-.pill-heavy{fill:#fff1e5}
-.pill-heavy-txt{font-size:10.5px;font-weight:600;fill:#bc4c00}
+.card{fill:#0d1117;stroke:#30363d}
+.panel{fill:#161b22}
+.line{stroke:#30363d;stroke-width:1}
+.track{fill:#21262d}
+.heading{font-size:17px;font-weight:600;fill:#e6edf3}
+.sub{font-size:11.5px;fill:#8b949e}
+.coltitle{font-size:14px;font-weight:600;fill:#e6edf3}
+.metric{font-size:11px;font-weight:600;fill:#8b949e;letter-spacing:0.3px}
+.lbl{font-size:11.5px;fill:#e6edf3}
+.lbl-rs{font-size:11.5px;font-weight:600;fill:#e6edf3}
+.val{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;fill:#8b949e}
+.val-rs{font-size:11.5px;text-anchor:end;font-variant-numeric:tabular-nums;font-weight:600;fill:#f48430}
+.note{font-size:10.5px;fill:#8b949e}
+.pill-light{fill:#1a3622}
+.pill-light-txt{font-size:10.5px;font-weight:600;fill:#3fb950}
+.pill-heavy{fill:#382214}
+.pill-heavy-txt{font-size:10.5px;font-weight:600;fill:#f48430}
 .b-rs{fill:#f48430}
-.b-zed{fill:#3b82f6}
-.b-rok{fill:#8b5cf6}
-.b-vsc{fill:#6e7781}
-@media(prefers-color-scheme:dark){
-  .card{fill:#0d1117;stroke:#30363d}
-  .panel{fill:#161b22}
-  .line{stroke:#30363d}
-  .track{fill:#21262d}
-  .heading,.coltitle,.lbl,.lbl-rs{fill:#e6edf3}
-  .sub,.metric,.val,.note{fill:#8b949e}
-  .val-rs{fill:#f48430}
-  .pill-light{fill:#1a3622}
-  .pill-light-txt{fill:#3fb950}
-  .pill-heavy{fill:#382214}
-  .pill-heavy-txt{fill:#f48430}
-  .b-zed{fill:#58a6ff}
-  .b-rok{fill:#a371f7}
-  .b-vsc{fill:#6e7681}
-}
+.b-zed{fill:#58a6ff}
+.b-rok{fill:#a371f7}
+.b-vsc{fill:#6e7681}
 </style>
 <rect class="card" x="0.5" y="0.5" width="879" height="667" rx="10" stroke-width="1"/>
 <path class="panel" d="M10.5 0.5 H869.5 A10 10 0 0 1 879.5 10.5 V90 H0.5 V10.5 A10 10 0 0 1 10.5 0.5 Z"/>
