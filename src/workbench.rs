@@ -1990,7 +1990,7 @@ impl Workbench {
         let t = &self.theme;
         match kind {
             TokenKind::Plain => t.fg,
-            TokenKind::Keyword => t.syn_keyword,
+            TokenKind::Keyword => t.syn_number, // Match rust-analyzer & Material Ocean (#F78C6C coral-orange italic)
             TokenKind::FnKeyword => t.syn_number, // Material Theme Ocean `keyword.other` (#F78C6C coral-orange)
             TokenKind::Func => t.syn_func,
             TokenKind::String => t.syn_string,
@@ -2146,6 +2146,7 @@ impl Workbench {
     }
 
     fn render_line_tokens(&self, line: &str, sem_spans: &[&crate::lsp::SemanticSpan]) -> Vec<(String, Rgba, bool, bool)> {
+        let t = &self.theme;
         if sem_spans.is_empty() {
             return tokenize_line(line)
                 .into_iter()
@@ -2172,10 +2173,28 @@ impl Workbench {
             }
             if e > s {
                 let text: String = chars[s..e].iter().collect();
-                let (color, italic) = self.semantic_color(&span.token_type);
-                // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
-                let allow_br = !matches!(span.token_type.as_str(), "string" | "comment" | "formatSpecifier" | "escapeSequence");
-                out.push((text, color, italic, allow_br));
+                if span.token_type == "string" {
+                    // Always sub-highlight `{}` / `{var}` placeholders and `\n` / `\t` escapes inside strings in cyan.
+                    for tok in tokenize_line(&text) {
+                        let col = if matches!(tok.kind, TokenKind::FormatPlaceholder) {
+                            t.syn_punct
+                        } else {
+                            t.syn_string
+                        };
+                        out.push((tok.text, col, false, false));
+                    }
+                } else if span.token_type == "unresolvedReference" {
+                    // In unlinked scratch files, rust-analyzer emits `unresolvedReference` for `i32`/`io`/etc. — use fallback rules!
+                    for tok in tokenize_line(&text) {
+                        let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
+                        out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
+                    }
+                } else {
+                    let (color, italic) = self.semantic_color(&span.token_type);
+                    // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
+                    let allow_br = !matches!(span.token_type.as_str(), "string" | "comment" | "formatSpecifier" | "escapeSequence");
+                    out.push((text, color, italic, allow_br));
+                }
                 cursor = e;
             }
         }

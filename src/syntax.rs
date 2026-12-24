@@ -36,6 +36,12 @@ const RUST_KEYWORDS: &[&str] = &[
     "Self", "super", "crate",
 ];
 
+const RUST_PRIMITIVES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "f32", "f64", "bool", "char", "str",
+];
+
 /// Fast single-line syntax tokenizer tuned for Rust (and works nicely for C/JS/TS/Py/TOML).
 pub fn tokenize_line(line: &str) -> Vec<Span> {
     let mut out = Vec::new();
@@ -54,6 +60,22 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
             let mut seg_start = start;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if quote == b'"' {
+                        let esc_end = if bytes[i + 1] == b'x' && i + 4 <= bytes.len() {
+                            i + 4
+                        } else if bytes[i + 1] == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                            line[i + 2..].find('}').map(|rel| i + 2 + rel + 1).unwrap_or(i + 2)
+                        } else {
+                            i + 2
+                        };
+                        if i > seg_start {
+                            out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
+                        }
+                        out.push(Span { text: line[i..esc_end].to_owned(), kind: TokenKind::FormatPlaceholder });
+                        i = esc_end;
+                        seg_start = i;
+                        continue;
+                    }
                     i += 2;
                     continue;
                 }
@@ -107,8 +129,12 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                 TokenKind::FnKeyword
             } else if RUST_KEYWORDS.contains(&word) {
                 TokenKind::Keyword
+            } else if RUST_PRIMITIVES.contains(&word) {
+                TokenKind::Type
             } else if i < bytes.len() && bytes[i] == b'(' {
                 TokenKind::Func
+            } else if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
+                TokenKind::Type
             } else if word.starts_with(|c: char| c.is_ascii_uppercase()) {
                 TokenKind::Type
             } else {
@@ -369,5 +395,16 @@ mod tests {
                 (5, 9, ": String"),
             ]
         );
+    }
+
+    #[test]
+    fn tokenize_line_matches_rust_analyzer_types_namespaces_and_escapes() {
+        let toks = tokenize_line("let random: i32 = 32;");
+        assert!(toks.iter().any(|t| t.text == "i32" && t.kind == TokenKind::Type));
+        let toks2 = tokenize_line("io::stdout().flush()");
+        assert!(toks2.iter().any(|t| t.text == "io" && t.kind == TokenKind::Type));
+        let toks3 = tokenize_line("println!(\"hi {x} \\n\");");
+        assert!(toks3.iter().any(|t| t.text == "{x}" && t.kind == TokenKind::FormatPlaceholder));
+        assert!(toks3.iter().any(|t| t.text == "\\n" && t.kind == TokenKind::FormatPlaceholder));
     }
 }
