@@ -1,4 +1,5 @@
 mod config;
+mod crates;
 mod editor;
 mod git;
 mod lsp;

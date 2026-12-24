@@ -43,6 +43,12 @@ enum SidebarTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtFilter {
+    Extensions,
+    Themes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BottomTab {
     Output,
     Terminal,
@@ -70,10 +76,17 @@ struct FileClipboard {
 
 #[derive(Clone, Debug)]
 struct ExtensionInfo {
+    id: String,
     name: String,
     publisher: String,
     version: String,
+    description: String,
+    categories: Vec<String>,
+    icon_path: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    repo_url: Option<String>,
     is_theme: bool,
+    is_builtin: bool,
     active: bool,
     preset: Option<String>,
 }
@@ -133,6 +146,14 @@ pub struct Workbench {
     run_pgid: Arc<Mutex<Option<u32>>>,
     resizing_sidebar: bool,
     sidebar_tab: SidebarTab,
+    ext_filter: ExtFilter,
+    selected_ext_id: Option<String>,
+    ext_detail_scroll: usize,
+    ext_updates: Arc<Mutex<HashMap<String, Option<String>>>>,
+    ext_checking: Arc<Mutex<bool>>,
+    ext_busy_msg: Option<String>,
+    crate_versions: Arc<Mutex<HashMap<String, Option<String>>>>,
+    crate_in_flight: Arc<Mutex<HashSet<String>>>,
     ext_query: String,
     ext_search_focused: bool,
     ext_scroll: usize,
@@ -213,6 +234,14 @@ impl Workbench {
             run_pgid: Arc::new(Mutex::new(None)),
             resizing_sidebar: false,
             sidebar_tab: SidebarTab::Explorer,
+            ext_filter: ExtFilter::Extensions,
+            selected_ext_id: None,
+            ext_detail_scroll: 0,
+            ext_updates: Arc::new(Mutex::new(HashMap::new())),
+            ext_checking: Arc::new(Mutex::new(false)),
+            ext_busy_msg: None,
+            crate_versions: Arc::new(Mutex::new(HashMap::new())),
+            crate_in_flight: Arc::new(Mutex::new(HashSet::new())),
             ext_query: String::new(),
             ext_search_focused: false,
             ext_scroll: 0,
@@ -356,6 +385,9 @@ impl Workbench {
                 client.did_save(&p, &text);
             }
             if let Some(p) = path {
+                if p.file_name().is_some_and(|n| n == "Cargo.toml") {
+                    self.check_cargo_toml_crates(cx);
+                }
                 self.refresh_diff_async(p, cx);
             }
             if let Some(root) = self.workspace.clone() {
@@ -412,6 +444,7 @@ impl Workbench {
                     }
                 }
                 self.editor = Some(buf);
+                self.selected_ext_id = None;
                 self.selected_tree_path = Some(abs.clone());
                 self.last_edit_at = None;
                 self.clear_hover();
@@ -420,6 +453,9 @@ impl Workbench {
                 self.completion_index = 0;
                 self.code_actions.clear();
                 self.overlay = OverlayMode::None;
+                if abs.file_name().is_some_and(|n| n == "Cargo.toml") {
+                    self.check_cargo_toml_crates(cx);
+                }
                 self.refresh_diff_async(abs, cx);
                 cx.notify();
             }
@@ -435,6 +471,9 @@ impl Workbench {
     }
 
     fn start_lsp_for(&mut self, root: PathBuf) {
+        if self.config.is_extension_disabled("rust-lang.rust-analyzer") {
+            return;
+        }
         if self.lsp.as_ref().is_some_and(|c| c.root == root) {
             return;
         }
@@ -633,6 +672,159 @@ impl Workbench {
             .map(Path::to_path_buf)
             .or_else(|| self.workspace.clone())
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())))
+    }
+
+    fn crate_checker_enabled(&self) -> bool {
+        !(self.config.is_extension_disabled("tamasfe.even-better-toml")
+            && self.config.is_extension_disabled("fill-labs.dependi"))
+    }
+
+    fn check_cargo_toml_crates(&mut self, cx: &mut Context<Self>) {
+        if !self.crate_checker_enabled() {
+            return;
+        }
+        let Some(buf) = &self.editor else { return };
+        if buf.path.as_ref().and_then(|p| p.file_name()).is_none_or(|n| n != "Cargo.toml") {
+            return;
+        }
+        let deps = crate::crates::parse_cargo_deps(&buf.text());
+        let to_fetch: Vec<String> = {
+            let cache = self.crate_versions.lock().unwrap();
+            let mut inflight = self.crate_in_flight.lock().unwrap();
+            let mut uniq = Vec::new();
+            for d in deps {
+                if !cache.contains_key(&d.name) && inflight.insert(d.name.clone()) {
+                    uniq.push(d.name);
+                }
+            }
+            uniq
+        };
+        if to_fetch.is_empty() {
+            return;
+        }
+        let cache = self.crate_versions.clone();
+        let inflight = self.crate_in_flight.clone();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut handles = Vec::new();
+                    for name in to_fetch {
+                        handles.push(std::thread::spawn(move || {
+                            let ver = crate::crates::fetch_latest_crate_version(&name);
+                            (name, ver)
+                        }));
+                    }
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+                })
+                .await;
+            {
+                let mut c = cache.lock().unwrap();
+                let mut inf = inflight.lock().unwrap();
+                for (name, ver) in results {
+                    inf.remove(&name);
+                    c.insert(name, ver);
+                }
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn check_extension_updates(&mut self, ids: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let targets: Vec<(String, String)> = ids
+            .into_iter()
+            .filter(|(id, _)| !id.starts_with("theme:") && id.contains('.'))
+            .collect();
+        if targets.is_empty() || *self.ext_checking.lock().unwrap() {
+            return;
+        }
+        *self.ext_checking.lock().unwrap() = true;
+        let updates = self.ext_updates.clone();
+        let checking = self.ext_checking.clone();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for (id, cur_ver) in targets {
+                        if let Some(latest) = fetch_openvsx_latest_version(&id) {
+                            let newer = crate::crates::is_newer_version(&cur_ver, &latest);
+                            out.push((id, if newer { Some(latest) } else { None }));
+                        } else {
+                            out.push((id, None));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let found_count = results.iter().filter(|(_, v)| v.is_some()).count();
+            {
+                let mut u = updates.lock().unwrap();
+                for (id, ver) in results {
+                    u.insert(id, ver);
+                }
+            }
+            *checking.lock().unwrap() = false;
+            let _ = this.update(cx, |wb, cx| {
+                wb.status_toast = Some(if found_count > 0 {
+                    format!("{found_count} extension update(s) available")
+                } else {
+                    "Extensions are up to date".into()
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_extension_cli(&mut self, action: &'static str, id: String, cx: &mut Context<Self>) {
+        let flag = match action {
+            "install" | "update" => "--install-extension",
+            "uninstall" => "--uninstall-extension",
+            _ => return,
+        };
+        self.ext_busy_msg = Some(match action {
+            "install" => format!("Installing {id}…"),
+            "update" => format!("Updating {id}…"),
+            _ => format!("Uninstalling {id}…"),
+        });
+        let updates = self.ext_updates.clone();
+        let id_clone = id.clone();
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cmd = Command::new("code");
+                    cmd.arg(flag).arg(&id_clone);
+                    if action == "update" {
+                        cmd.arg("--force");
+                    }
+                    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.ext_busy_msg = None;
+                if ok {
+                    wb.extensions = discover_extensions(&wb.theme.name);
+                    if action == "update" {
+                        updates.lock().unwrap().insert(id.clone(), None);
+                    }
+                    if action == "uninstall" && wb.selected_ext_id.as_deref() == Some(id.as_str()) {
+                        wb.selected_ext_id = None;
+                    }
+                    wb.status_toast = Some(match action {
+                        "install" => format!("Installed {id}"),
+                        "update" => format!("Updated {id}"),
+                        _ => format!("Uninstalled {id}"),
+                    });
+                } else {
+                    wb.status_toast = Some(format!("Failed to {action} {id}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_hover(&mut self) {
@@ -1430,6 +1622,12 @@ impl Workbench {
                 "backspace" => {
                     self.ext_query.pop();
                     self.ext_scroll = 0;
+                }
+                "enter" => {
+                    let q = self.ext_query.trim().to_owned();
+                    if q.contains('.') && !q.contains(' ') && !self.extensions.iter().any(|e| e.id.eq_ignore_ascii_case(&q)) {
+                        self.run_extension_cli("install", q, cx);
+                    }
                 }
                 _ if !ctrl && let Some(ch) = &ks.key_char => {
                     self.ext_query.push_str(ch);
@@ -2247,8 +2445,25 @@ impl Workbench {
     }
 
     fn render_window_title(&self) -> Option<Div> {
-        let buf = self.editor.as_ref()?;
         let t = &self.theme;
+        if let Some(sel_id) = &self.selected_ext_id
+            && let Some(ext) = self.extensions.iter().find(|e| &e.id == sel_id)
+        {
+            return Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(self.s(36.0)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(self.s(6.0)))
+                    .child(div().text_size(px(self.s(12.5))).text_color(t.accent).child(format!("Extension: {}", ext.name))),
+            );
+        }
+        let buf = self.editor.as_ref()?;
         let gs = buf.path.as_ref().and_then(|p| self.git_status.lock().unwrap().get(p).copied());
         let (git_label, git_color) = match gs {
             Some(GitState::Modified) => ("M", t.git_modified),
@@ -2727,6 +2942,22 @@ impl Workbench {
             }
         }
         let find_active_bg = rgba(0xea7a2288);
+        let is_cargo_toml = buf.path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n == "Cargo.toml");
+        let cargo_deps_by_line: HashMap<usize, crate::crates::CargoDep> = if is_cargo_toml && self.crate_checker_enabled() {
+            crate::crates::parse_cargo_deps(&buf.text()).into_iter().map(|d| (d.line, d)).collect()
+        } else {
+            HashMap::new()
+        };
+        let crate_cache_snap = if is_cargo_toml {
+            self.crate_versions.lock().unwrap().clone()
+        } else {
+            HashMap::new()
+        };
+        let crate_inflight_snap = if is_cargo_toml {
+            self.crate_in_flight.lock().unwrap().clone()
+        } else {
+            HashSet::new()
+        };
         let diff_map: HashMap<usize, GitState> = {
             let guard = self.git_diff.lock().unwrap();
             if guard.0.as_ref() == buf.path.as_ref() && buf.path.is_some() {
@@ -3178,6 +3409,68 @@ impl Workbench {
                     StyledText::new(SharedString::from(visual_text.clone()))
                         .with_runs(text_runs.clone()),
                 );
+            }
+            // Cargo.toml inline crate version badge (Even Better TOML / Dependi parity!)
+            if let Some(dep) = cargo_deps_by_line.get(&line_idx) {
+                match crate_cache_snap.get(&dep.name) {
+                    Some(Some(latest)) if crate::crates::is_newer_version(&dep.version, latest) => {
+                        let new_ver = latest.clone();
+                        let dep_name = dep.name.clone();
+                        let vs = dep.val_start;
+                        let ve = dep.val_end;
+                        code_row = code_row.child(
+                            div()
+                                .id(("crate-upg", line_idx))
+                                .cursor_pointer()
+                                .ml(px(self.s(12.0)))
+                                .px(px(self.s(6.0)))
+                                .py(px(self.s(1.0)))
+                                .rounded(px(self.s(3.0)))
+                                .bg(rgba(0xffcb6b1a))
+                                .text_size(px(self.s(11.0)))
+                                .text_color(t.diag_warn)
+                                .hover(|d| d.bg(rgba(0xffcb6b30)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(b) = &mut wb.editor
+                                        && let Some(ln) = b.lines.get(line_idx)
+                                        && ve <= ln.len()
+                                        && ln.is_char_boundary(vs)
+                                        && ln.is_char_boundary(ve)
+                                    {
+                                        let updated = format!("{}{}{}", &ln[..vs], new_ver, &ln[ve..]);
+                                        b.snapshot_undo();
+                                        b.lines[line_idx] = updated;
+                                        b.dirty = true;
+                                        wb.last_edit_at = Some(Instant::now());
+                                        wb.status_toast = Some(format!("Updated {dep_name} → {new_ver}"));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!("↑ {latest}  (click to update)")),
+                        );
+                    }
+                    Some(Some(latest)) => {
+                        code_row = code_row.child(
+                            div()
+                                .ml(px(self.s(12.0)))
+                                .text_size(px(self.s(11.0)))
+                                .text_color(t.git_added)
+                                .child(format!("✓ {latest}")),
+                        );
+                    }
+                    None if crate_inflight_snap.contains(&dep.name) => {
+                        code_row = code_row.child(
+                            div()
+                                .ml(px(self.s(12.0)))
+                                .text_size(px(self.s(11.0)))
+                                .text_color(t.fg_muted)
+                                .child("checking…"),
+                        );
+                    }
+                    _ => {}
+                }
             }
             // Closing-brace inlay label (`} fn main`, matching reference screenshot).
             if self.config.closing_brace_hints
@@ -4168,14 +4461,59 @@ impl Workbench {
 
         if self.sidebar_tab == SidebarTab::Extensions {
             let q = self.ext_query.to_lowercase();
+            let all_ext_count = self.extensions.iter().filter(|e| !e.is_theme).count();
+            let all_theme_count = self.extensions.iter().filter(|e| e.is_theme).count();
+            let want_themes = self.ext_filter == ExtFilter::Themes;
             let filtered: Vec<&ExtensionInfo> = self
                 .extensions
                 .iter()
-                .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q) || e.publisher.to_lowercase().contains(&q))
+                .filter(|e| e.is_theme == want_themes)
+                .filter(|e| {
+                    q.is_empty()
+                        || e.name.to_lowercase().contains(&q)
+                        || e.publisher.to_lowercase().contains(&q)
+                        || e.id.to_lowercase().contains(&q)
+                })
                 .collect();
             let total_ext = filtered.len();
             let ext_start = self.ext_scroll.min(total_ext.saturating_sub(14));
+            let updates_snap = self.ext_updates.lock().unwrap().clone();
+            let is_checking = *self.ext_checking.lock().unwrap();
+            let can_install_query = {
+                let qt = self.ext_query.trim();
+                qt.contains('.') && !qt.contains(' ') && !self.extensions.iter().any(|e| e.id.eq_ignore_ascii_case(qt))
+            };
+            let check_ids: Vec<(String, String)> = self
+                .extensions
+                .iter()
+                .filter(|e| !e.is_builtin)
+                .map(|e| (e.id.clone(), e.version.clone()))
+                .collect();
             let ra_ok = find_rust_analyzer().is_some();
+            let tab_btn = |id: &'static str, label: String, active: bool| {
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .flex_1()
+                    .py(px(self.s(5.0)))
+                    .rounded(px(self.s(5.0)))
+                    .bg(if active { t.list_active } else { rgba(0x00000000) })
+                    .hover(|d| d.bg(t.list_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(self.s(11.0)))
+                    .font_weight(if active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                    .text_color(if active { t.accent } else { t.fg_muted })
+                    .child(label)
+            };
+            let caret = |on: bool| -> Div {
+                if on {
+                    div().flex_none().w(px(1.5)).h(px(self.s(12.0))).bg(t.accent)
+                } else {
+                    div().flex_none().w(px(1.5)).h(px(self.s(12.0)))
+                }
+            };
             return div()
                 .id("right-explorer-panel")
                 .w(px(w))
@@ -4194,42 +4532,135 @@ impl Workbench {
                         .child(div().text_size(px(self.s(11.5))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("EXTENSIONS"))
                         .child(
                             div()
-                                .id("ext-back-exp")
-                                .cursor_pointer()
-                                .size(px(self.s(22.0)))
-                                .rounded(px(self.s(5.0)))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .hover(|d| d.bg(t.list_hover))
-                                .child(gpui::svg().path("close.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
-                                .on_click(cx.listener(|wb, _, _, cx| {
-                                    wb.sidebar_tab = SidebarTab::Explorer;
-                                    wb.ext_search_focused = false;
-                                    cx.notify();
-                                })),
+                                .gap(px(self.s(2.0)))
+                                .child(
+                                    div()
+                                        .id("ext-check-updates")
+                                        .cursor_pointer()
+                                        .size(px(self.s(22.0)))
+                                        .rounded(px(self.s(5.0)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|d| d.bg(t.list_hover))
+                                        .child(gpui::svg().path("refresh.svg").size(px(self.s(13.0))).text_color(if is_checking { t.accent } else { t.fg_muted }))
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            wb.check_extension_updates(check_ids.clone(), cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("ext-back-exp")
+                                        .cursor_pointer()
+                                        .size(px(self.s(22.0)))
+                                        .rounded(px(self.s(5.0)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|d| d.bg(t.list_hover))
+                                        .child(gpui::svg().path("close.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.sidebar_tab = SidebarTab::Explorer;
+                                            wb.ext_search_focused = false;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .id("ext-search-box")
                         .mx(px(self.s(12.0)))
-                        .mb(px(self.s(10.0)))
+                        .mb(px(self.s(8.0)))
                         .px(px(self.s(8.0)))
-                        .py(px(self.s(5.0)))
+                        .h(px(self.s(28.0)))
                         .rounded(px(self.s(5.0)))
                         .bg(t.input_bg)
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
                         .text_size(px(self.s(12.0)))
-                        .text_color(if self.ext_query.is_empty() { t.fg_muted } else { t.fg })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|wb, _, _, cx| {
                                 wb.ext_search_focused = true;
+                                wb.cursor_blink_on = true;
+                                wb.cursor_blink_at = Instant::now();
                                 cx.notify();
                             }),
                         )
-                        .child(if self.ext_query.is_empty() { "Search".to_owned() } else if self.ext_search_focused { format!("{}|", self.ext_query) } else { self.ext_query.clone() }),
+                        .map(|el| {
+                            if self.ext_query.is_empty() {
+                                el.when(self.ext_search_focused, |d| d.child(caret(self.cursor_blink_on)))
+                                    .child(div().flex_none().whitespace_nowrap().text_color(t.fg_muted).child("Search or paste id…"))
+                            } else {
+                                el.child(div().flex_none().whitespace_nowrap().text_color(t.fg).child(self.ext_query.clone()))
+                                    .when(self.ext_search_focused, |d| d.child(caret(self.cursor_blink_on)))
+                            }
+                        }),
                 )
+                .child(
+                    div()
+                        .mx(px(self.s(12.0)))
+                        .mb(px(self.s(8.0)))
+                        .p(px(self.s(2.0)))
+                        .rounded(px(self.s(6.0)))
+                        .bg(t.input_bg)
+                        .flex()
+                        .gap(px(self.s(2.0)))
+                        .child(
+                            tab_btn("ext-tab-ext", format!("Extensions ({all_ext_count})"), self.ext_filter == ExtFilter::Extensions)
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.ext_filter = ExtFilter::Extensions;
+                                    wb.ext_scroll = 0;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            tab_btn("ext-tab-thm", format!("Themes ({all_theme_count})"), self.ext_filter == ExtFilter::Themes)
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.ext_filter = ExtFilter::Themes;
+                                    wb.ext_scroll = 0;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when_some(self.ext_busy_msg.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .mx(px(self.s(12.0)))
+                            .mb(px(self.s(6.0)))
+                            .text_size(px(self.s(11.0)))
+                            .text_color(t.accent)
+                            .child(msg),
+                    )
+                })
+                .when(can_install_query, |el| {
+                    let install_id = self.ext_query.trim().to_owned();
+                    let label = format!("Install {install_id}");
+                    el.child(
+                        div()
+                            .id("ext-install-query")
+                            .cursor_pointer()
+                            .mx(px(self.s(12.0)))
+                            .mb(px(self.s(6.0)))
+                            .px(px(self.s(10.0)))
+                            .py(px(self.s(5.0)))
+                            .rounded(px(self.s(5.0)))
+                            .bg(t.accent_dim)
+                            .text_size(px(self.s(11.5)))
+                            .text_color(t.accent)
+                            .hover(|d| d.bg(t.list_active))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.run_extension_cli("install", install_id.clone(), cx);
+                                cx.notify();
+                            }))
+                            .child(label),
+                    )
+                })
                 .child(
                     div()
                         .id("ext-list-scroll")
@@ -4250,40 +4681,65 @@ impl Workbench {
                             wb.ext_scroll = (wb.ext_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .px(px(self.s(14.0)))
-                                .py(px(self.s(6.0)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .child(div().text_size(px(self.s(12.5))).text_color(t.fg).text_ellipsis().overflow_hidden().whitespace_nowrap().child("rust-analyzer"))
-                                        .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })),
-                                )
-                                .child(div().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error })),
-                        )
+                        .when(!want_themes && q.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(self.s(14.0)))
+                                    .py(px(self.s(6.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(div().text_size(px(self.s(12.5))).text_color(t.fg).text_ellipsis().overflow_hidden().whitespace_nowrap().child("rust-analyzer (LSP)"))
+                                            .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(if ra_ok { self.lsp_status.label() } else { "missing in PATH".into() })),
+                                    )
+                                    .child(div().size(px(self.s(6.0))).rounded_full().bg(if ra_ok { t.accent } else { t.diag_error })),
+                            )
+                        })
                         .children(filtered.into_iter().enumerate().skip(ext_start).take(32).map(|(i, ext)| {
-                            let preset = ext.preset.clone();
+                            let ext_id = ext.id.clone();
+                            let is_sel = self.selected_ext_id.as_deref() == Some(ext.id.as_str());
+                            let is_disabled = self.config.is_extension_disabled(&ext.id);
+                            let upd_ver = updates_snap.get(&ext.id).and_then(|v| v.clone());
+                            let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
+                            let icon_path = ext.icon_path.clone();
                             div()
                                 .id(("sb-ext", i))
                                 .cursor_pointer()
-                                .px(px(self.s(14.0)))
+                                .px(px(self.s(12.0)))
                                 .py(px(self.s(6.0)))
+                                .bg(if is_sel { t.list_active } else { rgba(0x00000000) })
                                 .hover(|d| d.bg(t.list_hover))
+                                .when(is_disabled, |el| el.opacity(0.55))
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(self.s(8.0)))
-                                .when_some(preset, |el, name| {
-                                    el.on_click(cx.listener(move |wb, _, _, cx| {
-                                        wb.apply_theme(&name);
-                                        cx.notify();
-                                    }))
+                                .gap(px(self.s(9.0)))
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    wb.selected_ext_id = Some(ext_id.clone());
+                                    wb.ext_detail_scroll = 0;
+                                    wb.ext_search_focused = false;
+                                    cx.notify();
+                                }))
+                                .map(|el| match icon_path {
+                                    Some(ip) => el.child(gpui::img(ip).size(px(self.s(28.0))).rounded(px(self.s(5.0))).flex_none()),
+                                    None => el.child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(self.s(28.0)))
+                                            .rounded(px(self.s(5.0)))
+                                            .bg(t.input_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(self.s(12.0)))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(if ext.active { t.accent } else { t.fg_muted })
+                                            .child(monogram),
+                                    ),
                                 })
                                 .child(
                                     div()
@@ -4291,10 +4747,35 @@ impl Workbench {
                                         .flex_col()
                                         .min_w_0()
                                         .flex_1()
-                                        .child(div().text_size(px(self.s(12.5))).text_color(if ext.active { t.accent } else { t.fg }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ext.name.clone()))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(self.s(4.0)))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(self.s(12.5)))
+                                                        .text_color(if ext.active { t.accent } else { t.fg })
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(ext.name.clone()),
+                                                )
+                                                .when(upd_ver.is_some(), |el| {
+                                                    el.child(div().flex_none().text_size(px(self.s(10.0))).text_color(t.diag_warn).child(format!("↑ {}", upd_ver.unwrap_or_default())))
+                                                })
+                                                .when(is_disabled, |el| {
+                                                    el.child(div().flex_none().text_size(px(self.s(9.5))).text_color(t.fg_muted).child("off"))
+                                                })
+                                                .when(ext.active && !is_disabled, |el| {
+                                                    el.child(div().flex_none().size(px(self.s(6.0))).rounded_full().bg(t.accent))
+                                                }),
+                                        )
                                         .child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}  {}", ext.publisher, ext.version))),
                                 )
-                                .when(ext.active, |el| el.child(div().text_size(px(self.s(10.5))).text_color(t.accent).child("•")))
                         })),
                 );
         }
@@ -4631,6 +5112,353 @@ impl Workbench {
                     }))
                     .children(rows)
             })
+    }
+
+    fn render_extension_detail(&self, ext_id: &str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = &self.theme;
+        let Some(ext) = self.extensions.iter().find(|e| e.id == ext_id).cloned() else {
+            return div().id("ext-detail-empty").flex_1().bg(t.editor_bg);
+        };
+        let is_disabled = self.config.is_extension_disabled(&ext.id);
+        let upd_ver = self.ext_updates.lock().unwrap().get(&ext.id).and_then(|v| v.clone());
+        let is_checking = *self.ext_checking.lock().unwrap();
+        let readme_text = ext
+            .dir
+            .as_ref()
+            .and_then(|d| {
+                for cand in ["README.md", "readme.md", "Readme.md"] {
+                    let p = d.join(cand);
+                    if let Ok(s) = std::fs::read_to_string(p) {
+                        return Some(s);
+                    }
+                }
+                None
+            })
+            .unwrap_or_else(|| {
+                if ext.description.is_empty() {
+                    "No README available for this extension.".into()
+                } else {
+                    ext.description.clone()
+                }
+            });
+        let blocks = parse_hover_blocks(&readme_text);
+        let max_scroll = blocks.len().saturating_sub(2);
+        let scroll = self.ext_detail_scroll.min(max_scroll);
+        let size_label = ext
+            .dir
+            .as_ref()
+            .map(|d| format_dir_size(dir_size_bytes(d)))
+            .unwrap_or_else(|| "Built-in".into());
+        let monogram = ext.name.chars().next().unwrap_or('E').to_uppercase().to_string();
+        let id_toggle = ext.id.clone();
+        let id_check = ext.id.clone();
+        let ver_check = ext.version.clone();
+        let id_upd = ext.id.clone();
+        let id_uninst = ext.id.clone();
+        let preset_opt = ext.preset.clone();
+        let repo_opt = ext.repo_url.clone();
+
+        let action_btn = |id: &'static str, label: String, primary: bool| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .px(px(self.s(12.0)))
+                .py(px(self.s(5.0)))
+                .rounded(px(self.s(5.0)))
+                .bg(if primary { t.accent } else { t.input_bg })
+                .hover(|d| d.bg(if primary { t.accent } else { t.list_hover }))
+                .text_size(px(self.s(12.0)))
+                .font_weight(if primary { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                .text_color(if primary { t.editor_bg } else { t.fg })
+                .child(label)
+        };
+
+        div()
+            .id("ext-detail-view")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.editor_bg)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .px(px(self.s(36.0)))
+            .py(px(self.s(24.0)))
+            .gap(px(self.s(18.0)))
+            .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                let dy = match ev.delta {
+                    gpui::ScrollDelta::Lines(p) => -p.y.round() as isize,
+                    gpui::ScrollDelta::Pixels(p) => -(f32::from(p.y) / 28.0).round() as isize,
+                };
+                if dy == 0 {
+                    return;
+                }
+                wb.ext_detail_scroll = (wb.ext_detail_scroll as isize + dy).clamp(0, max_scroll as isize) as usize;
+                cx.notify();
+            }))
+            // Hero header matching VS Code reference layout
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(self.s(18.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(self.s(20.0)))
+                            .min_w_0()
+                            .flex_1()
+                            .map(|el| match ext.icon_path.clone() {
+                                Some(ip) => el.child(gpui::img(ip).size(px(self.s(76.0))).rounded(px(self.s(10.0))).flex_none()),
+                                None => el.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(self.s(76.0)))
+                                        .rounded(px(self.s(10.0)))
+                                        .bg(t.input_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(self.s(28.0)))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.accent)
+                                        .child(monogram),
+                                ),
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(self.s(6.0)))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(self.s(10.0)))
+                                            .child(div().text_size(px(self.s(22.0))).font_weight(gpui::FontWeight::BOLD).text_color(t.fg).child(ext.name.clone()))
+                                            .when(is_disabled, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(self.s(7.0)))
+                                                        .py(px(self.s(2.0)))
+                                                        .rounded(px(self.s(4.0)))
+                                                        .bg(t.input_bg)
+                                                        .text_size(px(self.s(10.5)))
+                                                        .text_color(t.fg_muted)
+                                                        .child("Disabled"),
+                                                )
+                                            }),
+                                    )
+                                    .child(div().text_size(px(self.s(12.5))).text_color(t.fg_muted).child(format!("{}  •  v{}", ext.publisher, ext.version)))
+                                    .when(!ext.description.is_empty(), |el| {
+                                        el.child(div().text_size(px(self.s(13.0))).text_color(t.fg).child(ext.description.clone()))
+                                    })
+                                    .child(
+                                        div()
+                                            .mt(px(self.s(4.0)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(self.s(8.0)))
+                                            .when_some(preset_opt, |el, pname| {
+                                                let lbl = if ext.active { "Active Theme".to_owned() } else { "Apply Theme".to_owned() };
+                                                el.child(action_btn("ext-det-apply", lbl, !ext.active).on_click(cx.listener(move |wb, _, _, cx| {
+                                                    wb.apply_theme(&pname);
+                                                    cx.notify();
+                                                })))
+                                            })
+                                            .child(
+                                                action_btn(
+                                                    "ext-det-toggle",
+                                                    if is_disabled { "Enable".into() } else { "Disable".into() },
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    let now_dis = wb.config.toggle_extension_disabled(&id_toggle);
+                                                    wb.config.save();
+                                                    if id_toggle.eq_ignore_ascii_case("rust-lang.rust-analyzer") && now_dis {
+                                                        wb.lsp = None;
+                                                        wb.lsp_status = LspStatus::Idle;
+                                                    }
+                                                    wb.status_toast = Some(format!(
+                                                        "{} {}",
+                                                        if now_dis { "Disabled" } else { "Enabled" },
+                                                        id_toggle
+                                                    ));
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .when(!ext.is_builtin, |el| {
+                                                let mut b = el;
+                                                if let Some(lat) = upd_ver.clone() {
+                                                    b = b.child(
+                                                        action_btn("ext-det-upd", format!("Update to {lat}"), true).on_click(cx.listener(move |wb, _, _, cx| {
+                                                            wb.run_extension_cli("update", id_upd.clone(), cx);
+                                                            cx.notify();
+                                                        })),
+                                                    );
+                                                } else {
+                                                    b = b.child(
+                                                        action_btn(
+                                                            "ext-det-chk",
+                                                            if is_checking { "Checking…".into() } else { "Check Update".into() },
+                                                            false,
+                                                        )
+                                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                                            wb.check_extension_updates(vec![(id_check.clone(), ver_check.clone())], cx);
+                                                            cx.notify();
+                                                        })),
+                                                    );
+                                                }
+                                                b.child(
+                                                    action_btn("ext-det-uninst", "Uninstall".into(), false).on_click(cx.listener(move |wb, _, _, cx| {
+                                                        wb.run_extension_cli("uninstall", id_uninst.clone(), cx);
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ext-det-close")
+                            .cursor_pointer()
+                            .size(px(self.s(26.0)))
+                            .rounded(px(self.s(5.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(self.s(15.0)))
+                            .text_color(t.fg_muted)
+                            .hover(|d| d.bg(t.list_hover).text_color(t.fg))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.selected_ext_id = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(div().w_full().h(px(1.0)).bg(rgba(0xffffff14)))
+            // Two-column details + metadata matching reference screenshot
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(px(self.s(28.0)))
+                    .overflow_hidden()
+                    // Left: README details
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(self.s(8.0)))
+                            .child(div().text_size(px(self.s(11.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.accent).child("DETAILS"))
+                            .children(blocks.into_iter().skip(scroll).take(28).map(|block| match block {
+                                HoverBlock::Divider => div().w_full().h(px(1.0)).my(px(self.s(4.0))).bg(rgba(0xffffff14)).into_any_element(),
+                                HoverBlock::Code(lines) => div()
+                                    .w_full()
+                                    .p(px(self.s(10.0)))
+                                    .rounded(px(self.s(6.0)))
+                                    .bg(t.sidebar_bg)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(self.s(2.0)))
+                                    .children(lines.into_iter().take(24).map(|cl| {
+                                        div()
+                                            .font_family(SharedString::from(self.config.font_family.clone()))
+                                            .text_size(px(self.s(12.0)))
+                                            .text_color(t.fg)
+                                            .child(cl)
+                                    }))
+                                    .into_any_element(),
+                                HoverBlock::Paragraph(para) => {
+                                    let is_h = para.starts_with('#');
+                                    let clean = para.trim_start_matches('#').trim().to_owned();
+                                    div()
+                                        .text_size(px(self.s(if is_h { 15.0 } else { 12.5 })))
+                                        .font_weight(if is_h { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                                        .line_height(px(self.s(18.5)))
+                                        .text_color(t.fg)
+                                        .child(clean)
+                                        .into_any_element()
+                                }
+                            })),
+                    )
+                    // Right: Installation / Categories / Resources metadata
+                    .child(
+                        div()
+                            .w(px(self.s(220.0)))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(self.s(14.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(self.s(5.0)))
+                                    .child(div().text_size(px(self.s(12.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("Installation"))
+                                    .child(div().flex().justify_between().text_size(px(self.s(11.5))).child(div().text_color(t.fg_muted).child("Identifier")).child(div().text_color(t.fg).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ext.id.clone())))
+                                    .child(div().flex().justify_between().text_size(px(self.s(11.5))).child(div().text_color(t.fg_muted).child("Version")).child(div().text_color(t.fg).child(ext.version.clone())))
+                                    .child(div().flex().justify_between().text_size(px(self.s(11.5))).child(div().text_color(t.fg_muted).child("Status")).child(div().text_color(if is_disabled { t.fg_muted } else { t.git_added }).child(if is_disabled { "Disabled" } else { "Enabled" })))
+                                    .child(div().flex().justify_between().text_size(px(self.s(11.5))).child(div().text_color(t.fg_muted).child("Size")).child(div().text_color(t.accent).child(size_label)))
+                                    .when_some(upd_ver, |el, lat| {
+                                        el.child(div().flex().justify_between().text_size(px(self.s(11.5))).child(div().text_color(t.fg_muted).child("Latest")).child(div().text_color(t.diag_warn).child(lat)))
+                                    }),
+                            )
+                            .when(!ext.categories.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(self.s(6.0)))
+                                        .child(div().text_size(px(self.s(12.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("Categories"))
+                                        .child(
+                                            div().flex().flex_wrap().gap(px(self.s(5.0))).children(ext.categories.iter().map(|c| {
+                                                div()
+                                                    .px(px(self.s(7.0)))
+                                                    .py(px(self.s(2.0)))
+                                                    .rounded(px(self.s(4.0)))
+                                                    .bg(t.input_bg)
+                                                    .text_size(px(self.s(11.0)))
+                                                    .text_color(t.fg_muted)
+                                                    .child(c.clone())
+                                            })),
+                                        ),
+                                )
+                            })
+                            .when_some(repo_opt, |el, url| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(self.s(5.0)))
+                                        .child(div().text_size(px(self.s(12.0))).font_weight(gpui::FontWeight::MEDIUM).text_color(t.fg).child("Resources"))
+                                        .child(
+                                            div()
+                                                .id("ext-det-repo")
+                                                .cursor_pointer()
+                                                .text_size(px(self.s(11.5)))
+                                                .text_color(t.accent)
+                                                .hover(|d| d.underline())
+                                                .on_click(move |_, _, _| {
+                                                    let _ = Command::new("xdg-open").arg(&url).spawn();
+                                                })
+                                                .child("Repository ↗"),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -6109,41 +6937,140 @@ fn material_icon_path(name: &str, is_dir: bool, expanded: bool) -> Option<PathBu
     path.is_file().then_some(path)
 }
 
+fn fetch_openvsx_latest_version(id: &str) -> Option<String> {
+    let (publisher, name) = id.split_once('.')?;
+    let url = format!("https://open-vsx.org/api/{publisher}/{name}");
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "6", &url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    json.get("version").and_then(serde_json::Value::as_str).map(str::to_owned)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.is_file() {
+                total += md.len();
+            } else if md.is_dir() && p.file_name().is_none_or(|n| n != "node_modules") {
+                total += dir_size_bytes(&p);
+            }
+        }
+    }
+    total
+}
+
+fn format_dir_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
     let mut out = Vec::new();
     for name in ThemePalette::preset_names() {
         out.push(ExtensionInfo {
+            id: format!("theme:{name}"),
             name: (*name).to_owned(),
             publisher: "Built-in Theme".into(),
             version: "1.0.0".into(),
+            description: format!("Built-in {name} color theme preset for rscode."),
+            categories: vec!["Themes".into()],
+            icon_path: None,
+            dir: None,
+            repo_url: None,
             is_theme: true,
+            is_builtin: true,
             active: *name == active_theme,
             preset: Some((*name).to_owned()),
         });
     }
-    // Also discover installed VS Code extensions (metadata only — super fast!).
+    // Discover installed VS Code extensions, deduplicating by ID (keep highest version!).
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let ext_json = home.join(".vscode/extensions/extensions.json");
+    let mut by_id: HashMap<String, (String, PathBuf)> = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(ext_json)
         && let Ok(serde_json::Value::Array(entries)) = serde_json::from_str(&text)
     {
-        for e in entries.into_iter().take(20) {
-            let id = e["identifier"]["id"].as_str().unwrap_or_default();
-            let (pub_name, ext_name) = id.split_once('.').unwrap_or(("vscode", id));
-            let ver = e["version"].as_str().unwrap_or("?").to_owned();
-            if ext_name.is_empty() {
+        for e in entries {
+            let id = e["identifier"]["id"].as_str().unwrap_or_default().to_owned();
+            if id.is_empty() {
                 continue;
             }
-            out.push(ExtensionInfo {
-                name: ext_name.to_owned(),
-                publisher: pub_name.to_owned(),
-                version: ver,
-                is_theme: false,
-                active: false,
-                preset: None,
-            });
+            let ver = e["version"].as_str().unwrap_or("0.0.0").to_owned();
+            let dir = e["location"]["path"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".vscode/extensions").join(format!("{id}-{ver}")));
+            let replace = match by_id.get(&id) {
+                None => true,
+                Some((old_ver, _)) => crate::crates::is_newer_version(old_ver, &ver),
+            };
+            if replace {
+                by_id.insert(id, (ver, dir));
+            }
         }
     }
+    let mut installed: Vec<ExtensionInfo> = by_id
+        .into_iter()
+        .map(|(id, (ver, dir))| {
+            let (pub_name, fallback_name) = id.split_once('.').unwrap_or(("vscode", id.as_str()));
+            let pkg: serde_json::Value = std::fs::read_to_string(dir.join("package.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let raw_display = pkg["displayName"].as_str().unwrap_or(fallback_name);
+            let name = if raw_display.starts_with('%') { fallback_name.to_owned() } else { raw_display.to_owned() };
+            let raw_desc = pkg["description"].as_str().unwrap_or("");
+            let description = if raw_desc.starts_with('%') { String::new() } else { raw_desc.to_owned() };
+            let categories: Vec<String> = pkg["categories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let has_themes = pkg["contributes"]["themes"].as_array().is_some_and(|a| !a.is_empty());
+            let is_theme = has_themes || categories.iter().any(|c| c.eq_ignore_ascii_case("Themes"));
+            let icon_path = pkg["icon"].as_str().and_then(|rel| {
+                let p = dir.join(rel);
+                p.is_file().then_some(p)
+            });
+            let repo_url = pkg["repository"]["url"]
+                .as_str()
+                .or_else(|| pkg["repository"].as_str())
+                .or_else(|| pkg["homepage"].as_str())
+                .map(|u| u.trim_start_matches("git+").trim_end_matches(".git").to_owned());
+            ExtensionInfo {
+                id: id.clone(),
+                name,
+                publisher: pub_name.to_owned(),
+                version: ver,
+                description,
+                categories,
+                icon_path,
+                dir: dir.is_dir().then_some(dir),
+                repo_url,
+                is_theme,
+                is_builtin: false,
+                active: false,
+                preset: None,
+            }
+        })
+        .collect();
+    installed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.extend(installed);
     out
 }
 
@@ -6335,9 +7262,13 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let show_sidebar = self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some());
-        let main_area = match &self.editor {
-            Some(buf) => self.render_editor(buf, window, cx).into_any_element(),
-            None => self.render_greeter(window, cx).into_any_element(),
+        let main_area = if let Some(ext_id) = self.selected_ext_id.clone() {
+            self.render_extension_detail(&ext_id, cx).into_any_element()
+        } else {
+            match &self.editor {
+                Some(buf) => self.render_editor(buf, window, cx).into_any_element(),
+                None => self.render_greeter(window, cx).into_any_element(),
+            }
         };
         let main_column = div()
             .flex_1()

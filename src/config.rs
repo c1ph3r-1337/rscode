@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub recent_folders: Vec<PathBuf>,
     pub recent_files: Vec<PathBuf>,
     pub recent_commands: Vec<String>,
+    pub disabled_extensions: Vec<String>,
     pub color_overrides: std::collections::HashMap<String, String>,
 }
 
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             recent_folders: Vec::new(),
             recent_files: Vec::new(),
             recent_commands: Vec::new(),
+            disabled_extensions: Vec::new(),
             color_overrides: std::collections::HashMap::new(),
         }
     }
@@ -150,6 +152,20 @@ impl AppConfig {
 
     pub fn remove_recent_command(&mut self, action: &str) {
         self.recent_commands.retain(|x| x != action);
+    }
+
+    pub fn is_extension_disabled(&self, id: &str) -> bool {
+        self.disabled_extensions.iter().any(|x| x.eq_ignore_ascii_case(id))
+    }
+
+    pub fn toggle_extension_disabled(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.disabled_extensions.iter().position(|x| x.eq_ignore_ascii_case(id)) {
+            self.disabled_extensions.remove(pos);
+            false
+        } else {
+            self.disabled_extensions.push(id.to_owned());
+            true
+        }
     }
 }
 
