@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::crates::{CargoDep, parse_cargo_deps};
 use crate::lsp::{Diagnostic, InlayHint, SemanticSpan};
-use crate::syntax::{Scope, analyze_scopes};
+use crate::syntax::{Scope, analyze_scopes, infer_local_let_hints, main_fn_lines};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindMatch {
@@ -20,8 +22,16 @@ pub struct BufferState {
     pub sel_anchor: Option<(usize, usize)>,
     pub scroll_line: f32,
     pub dirty: bool,
+    pub revision: u64,
+    pub is_linked_rust: bool,
     pub undo: Vec<(Vec<String>, usize, usize)>,
+    pub redo: Vec<(Vec<String>, usize, usize)>,
     pub scopes: Vec<Scope>,
+    pub bracket_spans: Vec<(usize, usize, usize)>,
+    pub bracket_depths: Vec<usize>,
+    pub main_lines: Vec<usize>,
+    pub fallback_hints: Vec<InlayHint>,
+    pub cargo_deps: HashMap<usize, CargoDep>,
     pub diagnostics: Vec<Diagnostic>,
     pub inlay_hints: Vec<InlayHint>,
     pub semantic_tokens: Vec<SemanticSpan>,
@@ -46,8 +56,16 @@ impl Default for BufferState {
             sel_anchor: None,
             scroll_line: 0.0,
             dirty: false,
+            revision: 0,
+            is_linked_rust: false,
             undo: Vec::new(),
+            redo: Vec::new(),
             scopes: Vec::new(),
+            bracket_spans: Vec::new(),
+            bracket_depths: Vec::new(),
+            main_lines: Vec::new(),
+            fallback_hints: Vec::new(),
+            cargo_deps: HashMap::new(),
             diagnostics: Vec::new(),
             inlay_hints: Vec::new(),
             semantic_tokens: Vec::new(),
@@ -74,8 +92,9 @@ impl BufferState {
         if text.ends_with('\n') || lines.is_empty() {
             lines.push(String::new());
         }
-        let scopes = analyze_scopes(&lines);
-        Self { path, lines, scopes, ..Self::default() }
+        let mut buf = Self { path, lines, ..Self::default() };
+        buf.refresh_derived();
+        buf
     }
 
     pub fn text(&self) -> String {
@@ -103,7 +122,33 @@ impl BufferState {
         self.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e == "rs")
     }
 
+    pub fn is_toml(&self) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e == "toml")
+    }
+
+    pub fn is_cargo_toml(&self) -> bool {
+        self.path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n == "Cargo.toml")
+    }
+
+    pub fn language_id(&self) -> &'static str {
+        if self.is_rust() {
+            "rust"
+        } else if self.is_toml() {
+            "toml"
+        } else {
+            "plaintext"
+        }
+    }
+
     pub fn snapshot_undo(&mut self) {
+        self.redo.clear();
+        let unchanged = self
+            .undo
+            .last()
+            .is_some_and(|(prev_lines, _, _)| prev_lines == &self.lines);
+        if unchanged {
+            return;
+        }
         self.undo.push((self.lines.clone(), self.cursor_line, self.cursor_col));
         if self.undo.len() > 100 {
             self.undo.remove(0);
@@ -112,7 +157,20 @@ impl BufferState {
 
     pub fn undo(&mut self) {
         if let Some((lines, line, col)) = self.undo.pop() {
-            self.lines = lines;
+            self.redo.push((std::mem::replace(&mut self.lines, lines), self.cursor_line, self.cursor_col));
+            if self.redo.len() > 100 {
+                self.redo.remove(0);
+            }
+            self.cursor_line = line.min(self.lines.len().saturating_sub(1));
+            self.cursor_col = col.min(self.lines[self.cursor_line].len());
+            self.dirty = true;
+            self.refresh_derived();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some((lines, line, col)) = self.redo.pop() {
+            self.undo.push((std::mem::replace(&mut self.lines, lines), self.cursor_line, self.cursor_col));
             self.cursor_line = line.min(self.lines.len().saturating_sub(1));
             self.cursor_col = col.min(self.lines[self.cursor_line].len());
             self.dirty = true;
@@ -121,7 +179,29 @@ impl BufferState {
     }
 
     pub fn refresh_derived(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.scopes = analyze_scopes(&self.lines);
+        let (spans, depths) = compute_bracket_cache(&self.lines);
+        self.bracket_spans = spans;
+        self.bracket_depths = depths;
+        if self.is_rust() {
+            self.main_lines = main_fn_lines(&self.lines);
+            self.fallback_hints = if self.is_linked_rust {
+                Vec::new()
+            } else {
+                infer_local_let_hints(&self.lines)
+            };
+            self.cargo_deps.clear();
+        } else if self.is_cargo_toml() {
+            self.main_lines.clear();
+            self.fallback_hints.clear();
+            let joined = self.lines.join("\n");
+            self.cargo_deps = parse_cargo_deps(&joined).into_iter().map(|d| (d.line, d)).collect();
+        } else {
+            self.main_lines.clear();
+            self.fallback_hints.clear();
+            self.cargo_deps.clear();
+        }
         self.recompute_find_matches();
     }
 
@@ -158,9 +238,9 @@ impl BufferState {
         if first.is_char_boundary(fa) {
             out.push_str(&first[fa..]);
         }
-        for li in (sl + 1)..el {
+        for line in self.lines.iter().take(el).skip(sl + 1) {
             out.push('\n');
-            out.push_str(&self.lines[li]);
+            out.push_str(line);
         }
         out.push('\n');
         let last = &self.lines[el];
@@ -288,8 +368,7 @@ impl BufferState {
             t.is_empty() || t.starts_with("//")
         }) && (sl..=el).any(|li| self.lines[li].trim_start().starts_with("//"));
         if all_commented {
-            for li in sl..=el {
-                let line = &mut self.lines[li];
+            for line in self.lines.iter_mut().take(el + 1).skip(sl) {
                 let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
                 if line[indent..].starts_with("// ") {
                     line.replace_range(indent..indent + 3, "");
@@ -303,8 +382,7 @@ impl BufferState {
                 .map(|li| self.lines[li].bytes().take_while(|b| *b == b' ' || *b == b'\t').count())
                 .min()
                 .unwrap_or(0);
-            for li in sl..=el {
-                let line = &mut self.lines[li];
+            for line in self.lines.iter_mut().take(el + 1).skip(sl) {
                 if !line.trim().is_empty() && min_indent <= line.len() && line.is_char_boundary(min_indent) {
                     line.insert_str(min_indent, "// ");
                 }
@@ -322,8 +400,7 @@ impl BufferState {
         }
         self.snapshot_undo();
         let (sl, el) = self.selected_line_span();
-        for li in sl..=el {
-            let line = &mut self.lines[li];
+        for line in self.lines.iter_mut().take(el + 1).skip(sl) {
             if outdent {
                 let spaces = line.bytes().take(4).take_while(|b| *b == b' ').count();
                 if spaces > 0 {
@@ -874,6 +951,62 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Single-pass bracket span & depth computation cached on `BufferState` (`OPT-001`).
+pub fn compute_bracket_cache(lines: &[String]) -> (Vec<(usize, usize, usize)>, Vec<usize>) {
+    let mut bracket_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bracket_stack: Vec<(usize, usize)> = Vec::new();
+    let mut bracket_depths = vec![0usize; lines.len()];
+    let mut running_depth = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        bracket_depths[idx] = running_depth;
+        if line.trim().starts_with("//") {
+            continue;
+        }
+        let indent_col: usize = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+        let mut in_str = false;
+        let mut esc = false;
+        for ch in line.chars() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if ch == '\\' && in_str {
+                esc = true;
+                continue;
+            }
+            if ch == '"' {
+                in_str = !in_str;
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if matches!(ch, '(' | '{' | '[') {
+                bracket_stack.push((idx, indent_col));
+                running_depth += 1;
+            } else if matches!(ch, ')' | '}' | ']') {
+                running_depth = running_depth.saturating_sub(1);
+                if let Some((open_line, open_col)) = bracket_stack.pop()
+                    && idx > open_line
+                {
+                    bracket_spans.push((open_line, idx, open_col));
+                }
+            }
+        }
+    }
+    let last_line = lines.len();
+    for (open_line, open_col) in bracket_stack {
+        if last_line > open_line {
+            bracket_spans.push((open_line, last_line, open_col));
+        }
+    }
+    (bracket_spans, bracket_depths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,5 +1121,23 @@ mod tests {
         b.select_word_at(0, 6);
         assert!(b.delete_selection());
         assert_eq!(b.lines[0], "let \"\" = 1;");
+    }
+
+    #[test]
+    fn undo_redo_and_revision_cache_work() {
+        let mut b = BufferState::from_text(Some(PathBuf::from("/tmp/t.rs")), "fn main() {\n    let x = 1;\n}");
+        let rev0 = b.revision;
+        assert!(!b.bracket_spans.is_empty());
+        assert_eq!(b.main_lines, vec![0]);
+        assert_eq!(b.language_id(), "rust");
+        b.snapshot_undo();
+        b.lines[1] = "    let x = 2;".into();
+        b.refresh_derived();
+        assert!(b.revision > rev0);
+        b.undo();
+        assert_eq!(b.lines[1], "    let x = 1;");
+        b.redo();
+        assert_eq!(b.lines[1], "    let x = 2;");
+        assert_eq!(BufferState::from_text(Some(PathBuf::from("/tmp/Cargo.toml")), "[dependencies]\nrand = \"0.8\"").cargo_deps.len(), 1);
     }
 }

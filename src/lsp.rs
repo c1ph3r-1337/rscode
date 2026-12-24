@@ -136,7 +136,7 @@ pub struct SemanticSpan {
     pub line: usize,
     pub start: usize,
     pub end: usize,
-    pub token_type: String,
+    pub token_type: Arc<str>,
     pub mutable: bool,
     pub modifiers: u32,
 }
@@ -349,7 +349,7 @@ struct LspReaderCtx {
     init_flag: Arc<Mutex<bool>>,
     shutdown_done: Arc<Mutex<bool>>,
     pending_after_init: Arc<Mutex<Vec<Value>>>,
-    legend: Arc<Mutex<Vec<String>>>,
+    legend: Arc<Mutex<Vec<Arc<str>>>>,
     mod_legend: Arc<Mutex<Vec<String>>>,
     encoding: Arc<Mutex<PositionEncoding>>,
 }
@@ -398,7 +398,7 @@ impl LspClient {
         let initialized = Arc::new(Mutex::new(false));
         let shutdown_done = Arc::new(Mutex::new(false));
         let pending_after_init: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let token_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let token_legend: Arc<Mutex<Vec<Arc<str>>>> = Arc::new(Mutex::new(Vec::new()));
         let token_mod_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let encoding = Arc::new(Mutex::new(PositionEncoding::Utf16));
         let stderr_log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
@@ -436,7 +436,8 @@ impl LspClient {
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut hdr_buf = String::new();
-            while let Some(msg) = read_lsp_message_reuse(&mut reader, &mut hdr_buf) {
+            let mut body_buf = Vec::new();
+            while let Some(msg) = read_lsp_message_reuse(&mut reader, &mut hdr_buf, &mut body_buf) {
                 handle_message(msg, &ctx);
             }
             if !*lock_unpoison(&ctx.shutdown_done) {
@@ -958,7 +959,7 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
                 };
             }
             if let Some(types) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"].as_array() {
-                *lock_unpoison(&ctx.legend) = types.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                *lock_unpoison(&ctx.legend) = types.iter().filter_map(Value::as_str).map(Arc::<str>::from).collect();
             }
             if let Some(mods) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"].as_array() {
                 *lock_unpoison(&ctx.mod_legend) = mods.iter().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -988,10 +989,8 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
             let mut items = Vec::new();
             if let Some(data) = result["data"].as_array() {
                 let (mut line, mut col) = (0usize, 0usize);
-                for chunk in data.chunks(5) {
-                    if chunk.len() < 5 {
-                        break;
-                    }
+                items.reserve(data.len() / 5);
+                for chunk in data.chunks_exact(5) {
                     let dl = chunk[0].as_u64().unwrap_or(0) as usize;
                     let ds = chunk[1].as_u64().unwrap_or(0) as usize;
                     let len = chunk[2].as_u64().unwrap_or(0) as usize;
@@ -1188,10 +1187,11 @@ pub fn write_lsp_message(writer: &mut impl Write, val: &Value) -> std::io::Resul
 
 pub fn read_lsp_message(reader: &mut impl BufRead) -> Option<Value> {
     let mut line = String::new();
-    read_lsp_message_reuse(reader, &mut line)
+    let mut body = Vec::new();
+    read_lsp_message_reuse(reader, &mut line, &mut body)
 }
 
-pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String) -> Option<Value> {
+pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String, buf: &mut Vec<u8>) -> Option<Value> {
     let mut content_len: Option<usize> = None;
     loop {
         line.clear();
@@ -1214,9 +1214,9 @@ pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String) -> O
     if len > MAX_LSP_MESSAGE_BYTES {
         return None;
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).ok()?;
-    serde_json::from_slice(&buf).ok()
+    buf.resize(len, 0);
+    reader.read_exact(buf).ok()?;
+    serde_json::from_slice(buf).ok()
 }
 
 #[cfg(test)]

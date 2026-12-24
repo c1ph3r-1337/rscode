@@ -68,19 +68,19 @@ pub fn tokenize_string_fragment(s: &str) -> Vec<Span> {
             continue;
         }
         // Highlight Rust format placeholders (`{}`, `{guess}`, `{:?}`) in cyan inside double-quoted strings!
-        if bytes[i] == b'{' {
-            if let Some(rel_end) = s[i..].find('}') {
-                let end = i + rel_end + 1;
-                let inner = &s[i + 1..end - 1];
-                if inner.is_empty() || inner.chars().all(|c| c.is_alphanumeric() || "_:?.<>".contains(c)) {
-                    if i > seg_start {
-                        out.push(Span { text: s[seg_start..i].to_owned(), kind: TokenKind::String });
-                    }
-                    out.push(Span { text: s[i..end].to_owned(), kind: TokenKind::FormatPlaceholder });
-                    i = end;
-                    seg_start = i;
-                    continue;
+        if bytes[i] == b'{'
+            && let Some(rel_end) = s[i..].find('}')
+        {
+            let end = i + rel_end + 1;
+            let inner = &s[i + 1..end - 1];
+            if inner.is_empty() || inner.chars().all(|c| c.is_alphanumeric() || "_:?.<>".contains(c)) {
+                if i > seg_start {
+                    out.push(Span { text: s[seg_start..i].to_owned(), kind: TokenKind::String });
                 }
+                out.push(Span { text: s[i..end].to_owned(), kind: TokenKind::FormatPlaceholder });
+                i = end;
+                seg_start = i;
+                continue;
             }
         }
         let ch = s[i..].chars().next().unwrap();
@@ -464,6 +464,7 @@ fn infer_expr_type(expr: &str) -> Option<&'static str> {
 /// Returns full-line fallback token kinds mapped to `(char_start, char_end, TokenKind)` so
 /// gaps and `unresolvedReference` spans from `rust-analyzer` keep full-line syntactic context
 /// (macros like `println!`, namespaces like `io::`, calls like `foo()`, primitives like `i32`).
+#[cfg(test)]
 pub fn tokenize_line_char_spans(line: &str) -> Vec<(usize, usize, TokenKind)> {
     tokenize_line_char_spans_opts(line, true)
 }

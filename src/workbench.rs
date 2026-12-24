@@ -17,7 +17,7 @@ use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
 use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
-use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment};
+use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment};
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -91,6 +91,9 @@ struct ExtensionInfo {
     preset: Option<String>,
 }
 
+type GitDiffSlot = Arc<Mutex<Arc<(Option<PathBuf>, HashMap<usize, GitState>)>>>;
+type CrateVersionsSlot = Arc<Mutex<Arc<HashMap<String, Option<String>>>>>;
+
 pub struct Workbench {
     pub focus_handle: FocusHandle,
     config: AppConfig,
@@ -99,7 +102,10 @@ pub struct Workbench {
     expanded_dirs: HashSet<PathBuf>,
     tree: Vec<TreeEntry>,
     git_status: Arc<Mutex<HashMap<PathBuf, GitState>>>,
-    git_diff: Arc<Mutex<(Option<PathBuf>, HashMap<usize, GitState>)>>,
+    git_diff: GitDiffSlot,
+    italic_font_family: String,
+    space_advance_cache: Arc<Mutex<HashMap<(String, u32), f32>>>,
+    cargo_root_cache: Arc<Mutex<HashMap<PathBuf, Option<PathBuf>>>>,
     editor: Option<BufferState>,
     overlay: OverlayMode,
     overlay_query: String,
@@ -155,7 +161,7 @@ pub struct Workbench {
     ext_size_inflight: Arc<Mutex<HashSet<PathBuf>>>,
     ext_checking: Arc<Mutex<bool>>,
     ext_busy_msg: Option<String>,
-    crate_versions: Arc<Mutex<HashMap<String, Option<String>>>>,
+    crate_versions: CrateVersionsSlot,
     crate_in_flight: Arc<Mutex<HashSet<String>>>,
     ext_query: String,
     ext_search_focused: bool,
@@ -181,6 +187,7 @@ impl Workbench {
     pub fn new(initial: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         let theme = ThemePalette::from_name(&config.theme, &config.color_overrides);
+        let italic_font_family = resolve_italic_font_family(&config.font_family);
         let extensions = discover_extensions(&theme.name);
         let mut wb = Self {
             focus_handle: cx.focus_handle(),
@@ -190,7 +197,10 @@ impl Workbench {
             expanded_dirs: HashSet::new(),
             tree: Vec::new(),
             git_status: Arc::new(Mutex::new(HashMap::new())),
-            git_diff: Arc::new(Mutex::new((None, HashMap::new()))),
+            git_diff: Arc::new(Mutex::new(Arc::new((None, HashMap::new())))),
+            italic_font_family,
+            space_advance_cache: Arc::new(Mutex::new(HashMap::new())),
+            cargo_root_cache: Arc::new(Mutex::new(HashMap::new())),
             editor: None,
             overlay: OverlayMode::None,
             overlay_query: String::new(),
@@ -246,7 +256,7 @@ impl Workbench {
             ext_size_inflight: Arc::new(Mutex::new(HashSet::new())),
             ext_checking: Arc::new(Mutex::new(false)),
             ext_busy_msg: None,
-            crate_versions: Arc::new(Mutex::new(crate::crates::load_crate_disk_cache())),
+            crate_versions: Arc::new(Mutex::new(Arc::new(crate::crates::load_crate_disk_cache()))),
             crate_in_flight: Arc::new(Mutex::new(HashSet::new())),
             ext_query: String::new(),
             ext_search_focused: false,
@@ -432,6 +442,19 @@ impl Workbench {
         self.start_lsp_for(abs);
     }
 
+    fn cached_cargo_root(&self, abs: &Path) -> Option<PathBuf> {
+        if let Ok(guard) = self.cargo_root_cache.lock()
+            && let Some(cached) = guard.get(abs)
+        {
+            return cached.clone();
+        }
+        let found = find_cargo_workspace_root(abs).or_else(|| find_cargo_root(abs));
+        if let Ok(mut guard) = self.cargo_root_cache.lock() {
+            guard.insert(abs.to_path_buf(), found.clone());
+        }
+        found
+    }
+
     fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let abs = std::fs::canonicalize(&path).unwrap_or(path);
         match BufferState::from_file(abs.clone()) {
@@ -454,9 +477,12 @@ impl Workbench {
                 self.config.push_recent_file(&abs);
                 self.config.save();
                 if buf.is_rust() {
-                    let lsp_root = find_cargo_workspace_root(&abs)
-                        .or_else(|| find_cargo_root(&abs))
-                        .or_else(|| self.workspace.clone());
+                    let cargo_root = self.cached_cargo_root(&abs);
+                    buf.is_linked_rust = cargo_root.is_some();
+                    if buf.is_linked_rust {
+                        buf.fallback_hints.clear();
+                    }
+                    let lsp_root = cargo_root.or_else(|| self.workspace.clone());
                     if let Some(root) = lsp_root
                         && self.lsp.as_ref().is_none_or(|c| c.root != root)
                     {
@@ -643,7 +669,7 @@ impl Workbench {
         let slot = self.git_diff.clone();
         let bg = cx.background_executor().spawn(async move {
             let map = file_diff_lines(&file);
-            *slot.lock().unwrap() = (Some(file), map);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new((Some(file), map));
         });
         cx.spawn(async move |this, cx| {
             bg.await;
@@ -752,7 +778,7 @@ impl Workbench {
         if buf.path.as_ref().and_then(|p| p.file_name()).is_none_or(|n| n != "Cargo.toml") {
             return;
         }
-        let deps = crate::crates::parse_cargo_deps(&buf.text());
+        let deps = buf.cargo_deps.values().cloned().collect::<Vec<_>>();
         let to_fetch: Vec<String> = {
             let cache = self.crate_versions.lock().unwrap_or_else(|e| e.into_inner());
             let mut inflight = self.crate_in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -776,12 +802,14 @@ impl Workbench {
                 .await;
             {
                 let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut next = (**c).clone();
                 let mut inf = inflight.lock().unwrap_or_else(|e| e.into_inner());
                 for (name, ver) in results {
                     inf.remove(&name);
-                    c.insert(name, ver);
+                    next.insert(name, ver);
                 }
-                crate::crates::save_crate_disk_cache(&c);
+                crate::crates::save_crate_disk_cache(&next);
+                *c = Arc::new(next);
             }
             let _ = this.update(cx, |_, cx| cx.notify());
         })
@@ -1954,7 +1982,14 @@ impl Workbench {
             }
             return;
         }
-        if ctrl && key.eq_ignore_ascii_case("z") {
+        if ctrl && (key.eq_ignore_ascii_case("y") || (shift && key.eq_ignore_ascii_case("z"))) {
+            buf.redo();
+            buf.clear_selection();
+            self.notify_lsp_change();
+            cx.notify();
+            return;
+        }
+        if ctrl && !shift && key.eq_ignore_ascii_case("z") {
             buf.undo();
             buf.clear_selection();
             self.notify_lsp_change();
@@ -2720,7 +2755,7 @@ impl Workbench {
             }
             if e > s {
                 let text: String = chars[s..e].iter().collect();
-                if span.token_type == "string" {
+                if &*span.token_type == "string" {
                     // Always sub-highlight `{}` / `{var}` placeholders and `\n` / `\t` escapes inside strings in cyan,
                     // even when rust-analyzer splits a string across multiple spans without surrounding quotes.
                     for tok in tokenize_string_fragment(&text) {
@@ -2731,7 +2766,7 @@ impl Workbench {
                         };
                         out.push((tok.text, col, false, false, false));
                     }
-                } else if span.token_type == "unresolvedReference" {
+                } else if &*span.token_type == "unresolvedReference" {
                     // In unlinked scratch files, rust-analyzer emits `unresolvedReference` for `println!`, `i32`, `io::`, etc.
                     // Always inherit from FULL-LINE `tokenize_line_char_spans(line)` so surrounding `!`, `::`, `(` are never lost!
                     let kind = fallback_kind_for_span(&full_fallback, s, e);
@@ -2740,7 +2775,7 @@ impl Workbench {
                 } else {
                     let (color, italic) = self.semantic_color(&span.token_type);
                     // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
-                    let allow_br = !matches!(span.token_type.as_str(), "string" | "comment" | "formatSpecifier" | "escapeSequence");
+                    let allow_br = !matches!(&*span.token_type, "string" | "comment" | "formatSpecifier" | "escapeSequence");
                     out.push((text, color, italic, span.mutable, allow_br));
                 }
                 cursor = e;
@@ -2974,9 +3009,12 @@ impl Workbench {
         let font_sz = self.s(self.config.font_size);
         let gutter_w = self.s(48.0);
         let start = buf.scroll_line.floor().max(0.0) as usize;
-        let visible_rows = 34usize;
+        let vp_h = f32::from(window.viewport_size().height);
+        let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
+        let editor_h = (vp_h - self.s(36.0) - bottom_h).max(line_h * 4.0);
+        let visible_rows = ((editor_h / line_h).ceil() as usize + 2).max(8);
         let end = (start + visible_rows).min(buf.lines.len());
-        let main_lines = if self.config.code_lens && buf.is_rust() { main_fn_lines(&buf.lines) } else { Vec::new() };
+        let main_lines = if self.config.code_lens && buf.is_rust() { &buf.main_lines[..] } else { &[] };
         let sticky = if self.config.sticky_scroll { sticky_headers_for(&buf.scopes, start, 3) } else { Vec::new() };
 
         let diag_by_line: HashMap<usize, Vec<&crate::lsp::Diagnostic>> = {
@@ -2986,19 +3024,14 @@ impl Workbench {
             }
             m
         };
-        let fallback_hints: Vec<crate::lsp::InlayHint> = if self.config.inlay_hints && buf.is_rust() {
-            infer_local_let_hints(&buf.lines)
-        } else {
-            Vec::new()
-        };
         let hints_by_line: HashMap<usize, Vec<&crate::lsp::InlayHint>> = {
             let mut m: HashMap<usize, Vec<&crate::lsp::InlayHint>> = HashMap::new();
             if self.config.inlay_hints {
                 for h in &buf.inlay_hints {
                     m.entry(h.line).or_default().push(h);
                 }
-                // Fill in obvious local `let` hints when `rust-analyzer` returned none for that line (e.g. unlinked scratch files).
-                for h in &fallback_hints {
+                // Fill in obvious local `let` hints only for unlinked scratch files (cached on BufferState!).
+                for h in &buf.fallback_hints {
                     if !m.contains_key(&h.line) {
                         m.entry(h.line).or_default().push(h);
                     }
@@ -3023,76 +3056,29 @@ impl Workbench {
             }
         }
         let find_active_bg = rgba(0xea7a2288);
-        let is_cargo_toml = buf.path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n == "Cargo.toml");
-        let cargo_deps_by_line: HashMap<usize, crate::crates::CargoDep> = if is_cargo_toml && self.crate_checker_enabled() {
-            crate::crates::parse_cargo_deps(&buf.text()).into_iter().map(|d| (d.line, d)).collect()
+        let is_cargo_toml = buf.is_cargo_toml();
+        let cargo_deps_by_line = &buf.cargo_deps;
+        let crate_cache_snap: Arc<HashMap<String, Option<String>>> = if is_cargo_toml {
+            self.crate_versions.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
-            HashMap::new()
-        };
-        let crate_cache_snap = if is_cargo_toml {
-            self.crate_versions.lock().unwrap().clone()
-        } else {
-            HashMap::new()
+            Arc::new(HashMap::new())
         };
         let crate_inflight_snap = if is_cargo_toml {
-            self.crate_in_flight.lock().unwrap().clone()
+            self.crate_in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
             HashSet::new()
         };
-        let diff_map: HashMap<usize, GitState> = {
-            let guard = self.git_diff.lock().unwrap();
-            if guard.0.as_ref() == buf.path.as_ref() && buf.path.is_some() {
-                guard.1.clone()
+        let diff_arc = self.git_diff.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let diff_map_ref: Option<&HashMap<usize, GitState>> =
+            if diff_arc.0.as_ref() == buf.path.as_ref() && buf.path.is_some() {
+                Some(&diff_arc.1)
             } else {
-                HashMap::new()
-            }
-        };
+                None
+            };
 
-        // Compute bracket pair spans (`{}` / `()` / `[]`) for vertical bracket pair guides.
-        let mut bracket_spans: Vec<(usize, usize, usize)> = Vec::new(); // (open_line, close_line, indent_col)
-        let mut bracket_stack: Vec<(usize, usize)> = Vec::new(); // (open_line, indent_col)
-        for (idx, line) in buf.lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum();
-            let mut in_str = false;
-            let mut esc = false;
-            for ch in line.chars() {
-                if esc {
-                    esc = false;
-                    continue;
-                }
-                if ch == '\\' && in_str {
-                    esc = true;
-                    continue;
-                }
-                if ch == '"' {
-                    in_str = !in_str;
-                    continue;
-                }
-                if in_str {
-                    continue;
-                }
-                if matches!(ch, '(' | '{' | '[') {
-                    bracket_stack.push((idx, indent_col));
-                } else if matches!(ch, ')' | '}' | ']')
-                    && let Some((open_line, open_col)) = bracket_stack.pop()
-                    && idx > open_line
-                {
-                    bracket_spans.push((open_line, idx, open_col));
-                }
-            }
-        }
-        // Unclosed outer scopes (e.g. while typing) extend to end of file so guide stays visible.
-        let last_line = buf.lines.len();
-        for (open_line, open_col) in bracket_stack {
-            if last_line > open_line {
-                bracket_spans.push((open_line, last_line, open_col));
-            }
-        }
-        // Innermost bracket pair enclosing the cursor gets the crisp active guide color.
+        // Cached single-pass bracket spans & depths from `BufferState` (`OPT-001` — zero per-frame rescan!).
+        let bracket_spans = &buf.bracket_spans;
+        let bracket_depths = &buf.bracket_depths;
         let active_span = bracket_spans
             .iter()
             .filter(|(ol, cl, _)| *ol <= buf.cursor_line && buf.cursor_line <= *cl)
@@ -3100,40 +3086,11 @@ impl Workbench {
             .copied();
         let active_guide_color = Rgba { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.45 };
         let inactive_guide_color = Rgba { r: t.accent.r, g: t.accent.g, b: t.accent.b, a: 0.14 };
-
-        let mut bracket_depths = vec![0usize; buf.lines.len()];
-        let mut running_depth = 0usize;
-        for (idx, line) in buf.lines.iter().enumerate() {
-            bracket_depths[idx] = running_depth;
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            let mut in_str = false;
-            let mut esc = false;
-            for ch in line.chars() {
-                if esc {
-                    esc = false;
-                    continue;
-                }
-                if ch == '\\' && in_str {
-                    esc = true;
-                    continue;
-                }
-                if ch == '"' {
-                    in_str = !in_str;
-                    continue;
-                }
-                if in_str {
-                    continue;
-                }
-                if matches!(ch, '(' | '{' | '[') {
-                    running_depth += 1;
-                } else if matches!(ch, ')' | '}' | ']') {
-                    running_depth = running_depth.saturating_sub(1);
-                }
-            }
-        }
+        let space_adv = {
+            let key = (self.config.font_family.clone(), (font_sz * 10.0) as u32);
+            let mut cache = self.space_advance_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *cache.entry(key).or_insert_with(|| measure_text_x(window, &self.config.font_family, font_sz, " "))
+        };
 
         let top_pad = if sticky.is_empty() { 4.0 } else { self.s(22.0) * sticky.len() as f32 + 4.0 };
         let mut cursor_anchor: Option<(f32, f32)> = None;
@@ -3230,7 +3187,7 @@ impl Workbench {
 
             // Vertical bracket pair guide lines (`open_line < line_idx < close_line`).
             let mut drawn_cols: Vec<(usize, bool)> = Vec::new();
-            for &(ol, cl, col_chars) in &bracket_spans {
+            for &(ol, cl, col_chars) in bracket_spans {
                 if ol < line_idx && line_idx < cl {
                     let is_act = active_span == Some((ol, cl, col_chars));
                     if let Some(existing) = drawn_cols.iter_mut().find(|(c, _)| *c == col_chars) {
@@ -3241,12 +3198,7 @@ impl Workbench {
                 }
             }
             for (col_chars, is_act) in drawn_cols {
-                let gx = self.s(12.0)
-                    + if col_chars == 0 {
-                        0.0
-                    } else {
-                        measure_text_x(window, &self.config.font_family, font_sz, &" ".repeat(col_chars))
-                    };
+                let gx = self.s(12.0) + col_chars as f32 * space_adv;
                 code_row = code_row.child(
                     div()
                         .absolute()
@@ -3304,7 +3256,7 @@ impl Workbench {
             let hint_bg: Option<Rgba> = None;
 
             // Compose visual string, text runs (exact italic font + underline!), and synthetic span map.
-            let italic_family = resolve_italic_font_family(&self.config.font_family);
+            let italic_family = self.italic_font_family.clone();
             let mut visual_text = String::with_capacity(line.len() + 32);
             let mut text_runs: Vec<TextRun> = Vec::new();
             let mut synthetic_spans: Vec<(usize, usize)> = Vec::new(); // (visual_start, visual_end)
@@ -3600,7 +3552,7 @@ impl Workbench {
                 );
             }
 
-            let _ruler_unused = diff_map.get(&line_idx);
+            let _ruler_unused = diff_map_ref.and_then(|m| m.get(&line_idx));
             let editor_origin_x = if self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some()) && !self.config.sidebar_right {
                 self.s(self.config.sidebar_width) + 6.0
             } else {
@@ -4183,7 +4135,7 @@ impl Workbench {
             let total_items = items.len();
             let max_scroll = total_items.saturating_sub(2);
             let scroll_off = self.hover_scroll.min(max_scroll);
-            let italic_family = resolve_italic_font_family(&self.config.font_family);
+            let italic_family = self.italic_font_family.clone();
             let h_font_norm = Font {
                 family: SharedString::from(self.config.font_family.clone()),
                 style: FontStyle::Normal,
@@ -6753,19 +6705,17 @@ fn run_command_for_rust_file(path: &Path, has_fn_main: bool) -> (String, Option<
     if rel_str == "src/main.rs" {
         return ("cargo run".to_owned(), Some(cargo_root));
     }
-    if let Some(rest) = rel_str.strip_prefix("src/bin/") {
-        if let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
-            && !name.contains('/')
-        {
-            return (format!("cargo run --bin {}", sh_quote(name)), Some(cargo_root));
-        }
+    if let Some(rest) = rel_str.strip_prefix("src/bin/")
+        && let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
+        && !name.contains('/')
+    {
+        return (format!("cargo run --bin {}", sh_quote(name)), Some(cargo_root));
     }
-    if let Some(rest) = rel_str.strip_prefix("examples/") {
-        if let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
-            && !name.contains('/')
-        {
-            return (format!("cargo run --example {}", sh_quote(name)), Some(cargo_root));
-        }
+    if let Some(rest) = rel_str.strip_prefix("examples/")
+        && let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
+        && !name.contains('/')
+    {
+        return (format!("cargo run --example {}", sh_quote(name)), Some(cargo_root));
     }
     // Non-`src/main.rs` file containing `fn main` inside a Cargo folder: run THIS file directly!
     if has_fn_main {
@@ -6812,7 +6762,7 @@ fn word_prefix_at(line: &str, col: usize) -> (usize, &str) {
 
 fn completion_kind_badge(kind: u64, t: &ThemePalette) -> (&'static str, Rgba) {
     match kind {
-        2 | 3 | 4 => ("f", rgba(0xb180d7ff)),   // Method / Function / Constructor (VS Code purple)
+        2..=4 => ("f", rgba(0xb180d7ff)),   // Method / Function / Constructor (VS Code purple)
         5 | 6 | 10 => ("v", rgba(0x75beffff)),  // Field / Variable / Property (VS Code blue)
         7 | 8 | 22 | 23 => ("S", rgba(0xee9d28ff)), // Class / Interface / Struct / Type (amber)
         9 => ("M", t.fg_muted),                 // Module
@@ -6877,7 +6827,7 @@ fn fuzzy_match_ranges(label: &str, prefix: &str) -> Vec<std::ops::Range<usize>> 
     if let Some(pos) = l_low.find(&p_low) {
         let end = pos + p_low.len();
         if label.is_char_boundary(pos) && label.is_char_boundary(end) {
-            return vec![pos..end];
+            return Vec::from([pos..end]);
         }
     }
     let mut ranges = Vec::new();
@@ -7227,7 +7177,7 @@ fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
             }
         })
         .collect();
-    installed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    installed.sort_by_key(|a| a.name.to_lowercase());
     out.extend(installed);
     out
 }
