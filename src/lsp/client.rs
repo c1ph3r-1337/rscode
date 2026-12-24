@@ -11,9 +11,9 @@ use super::encoding::{PositionEncoding, byte_to_lsp_col, clamp_char_boundary, fi
 use super::rust_analyzer::{default_configuration_for_section, find_rust_analyzer, strip_snippet_placeholders};
 use super::transport::{MAX_LSP_MESSAGE_BYTES, MAX_STDERR_LINES, lock_unpoison, read_lsp_message_reuse, write_lsp_message};
 use super::types::{
-    CodeActionItem, CompletionItem, Diagnostic, InlayHint, LspEvent, LspStatus, MOD_ASYNC,
-    MOD_DEFAULT_LIBRARY, MOD_DEPRECATED, MOD_MUTABLE, MOD_STATIC, MOD_UNSAFE, SemanticSpan,
-    TextEditItem,
+    CodeActionItem, CompletionItem, Diagnostic, InlayHint, LocationItem, LspEvent, LspStatus,
+    MOD_ASYNC, MOD_DEFAULT_LIBRARY, MOD_DEPRECATED, MOD_MUTABLE, MOD_STATIC, MOD_UNSAFE,
+    SemanticSpan, TextEditItem,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,6 +23,8 @@ enum ReqSlot {
     Hover,
     Completion,
     Definition,
+    References,
+    Formatting,
     CodeAction,
 }
 
@@ -35,6 +37,8 @@ enum PendingKind {
     Hover { line: usize, col: usize, request_gen: u64 },
     Completion { request_gen: u64 },
     Definition { request_gen: u64 },
+    References { request_gen: u64 },
+    Formatting { request_gen: u64 },
     CodeAction { request_gen: u64 },
 }
 
@@ -449,6 +453,80 @@ impl LspClient {
         self.record_slot(ReqSlot::Definition, uri, id, req_gen);
     }
 
+    pub fn did_change_watched_files(&self, changes: &[(PathBuf, u8)]) {
+        if !self.is_ready() || changes.is_empty() {
+            return;
+        }
+        let payload: Vec<Value> = changes
+            .iter()
+            .map(|(p, ty)| json!({ "uri": file_uri(p), "type": ty }))
+            .collect();
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": { "changes": payload }
+        }));
+    }
+
+    pub fn request_references(&self, path: &Path, line: usize, col: usize) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        let req_gen = self.next_slot_request(ReqSlot::References, &uri);
+        let id = self.send_request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": col },
+                "context": { "includeDeclaration": true }
+            }),
+            PendingKind::References { request_gen: req_gen },
+            uri.clone(),
+        );
+        self.record_slot(ReqSlot::References, uri, id, req_gen);
+    }
+
+    pub fn request_formatting(&self, path: &Path) {
+        if !self.is_ready() {
+            return;
+        }
+        let uri = file_uri(path);
+        let req_gen = self.next_slot_request(ReqSlot::Formatting, &uri);
+        let id = self.send_request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }),
+            PendingKind::Formatting { request_gen: req_gen },
+            uri.clone(),
+        );
+        self.record_slot(ReqSlot::Formatting, uri, id, req_gen);
+    }
+
+    pub fn request_reload_workspace(&self) {
+        if !self.is_ready() {
+            return;
+        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "rust-analyzer/reloadWorkspace",
+            "params": null
+        }));
+    }
+
+    pub fn request_flycheck_run(&self) {
+        if !self.is_ready() {
+            return;
+        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "rust-analyzer/runFlycheck",
+            "params": { "textDocument": null }
+        }));
+    }
+
     pub fn request_code_actions(&self, path: &Path, line: usize, col: usize) {
         if !self.is_ready() {
             return;
@@ -812,6 +890,46 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
                 let col = r["start"]["character"].as_u64().unwrap_or(0) as usize;
                 let _ = ctx.tx.send(LspEvent::Definition { uri, request_gen, path, line, col });
             }
+        }
+        PendingKind::References { request_gen } => {
+            let items = result
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|loc| {
+                            let u = loc.get("uri").or_else(|| loc.get("targetUri")).and_then(Value::as_str)?;
+                            let r = loc.get("range").or_else(|| loc.get("targetSelectionRange"))?;
+                            let path = uri_to_path(u)?;
+                            let line = r["start"]["line"].as_u64().unwrap_or(0) as usize;
+                            let col = r["start"]["character"].as_u64().unwrap_or(0) as usize;
+                            Some(LocationItem { path, line, col })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = ctx.tx.send(LspEvent::References { uri, request_gen, items });
+        }
+        PendingKind::Formatting { request_gen } => {
+            let edits = result
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|ed| {
+                            let r = ed.get("range")?;
+                            let new_text = ed.get("newText").and_then(Value::as_str)?.to_owned();
+                            Some(TextEditItem {
+                                uri: uri.clone(),
+                                line: r["start"]["line"].as_u64().unwrap_or(0) as usize,
+                                col: r["start"]["character"].as_u64().unwrap_or(0) as usize,
+                                end_line: r["end"]["line"].as_u64().unwrap_or(0) as usize,
+                                end_col: r["end"]["character"].as_u64().unwrap_or(0) as usize,
+                                new_text,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = ctx.tx.send(LspEvent::Formatting { uri, request_gen, edits });
         }
         PendingKind::CodeAction { request_gen } => {
             let items = parse_code_actions(result);

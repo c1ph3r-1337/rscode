@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+notify = "9.0.0-rc.4"
 gpui = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { git = "https://github.com/zed-industries/zed.git", rev = "6b733d105896a20924bd4aba87bd7baa20b62ac6", default-features = false, features = ["font-kit", "wayland", "x11"] }
 serde = { version = "1", features = ["derive"] }

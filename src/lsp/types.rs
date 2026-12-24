@@ -95,6 +95,13 @@ impl SemanticSpan {
 }
 
 #[derive(Clone, Debug)]
+pub struct LocationItem {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug)]
 pub enum LspEvent {
     Status(LspStatus),
     Diagnostics { uri: String, items: Vec<Diagnostic> },
@@ -104,6 +111,8 @@ pub enum LspEvent {
     Hover { uri: String, request_gen: u64, text: String, line: usize, col: usize },
     Completions { uri: String, request_gen: u64, items: Vec<CompletionItem> },
     Definition { uri: String, request_gen: u64, path: PathBuf, line: usize, col: usize },
+    References { uri: String, request_gen: u64, items: Vec<LocationItem> },
+    Formatting { uri: String, request_gen: u64, edits: Vec<TextEditItem> },
     CodeActions { uri: String, request_gen: u64, items: Vec<CodeActionItem> },
     Log(String),
 }

@@ -6,6 +6,7 @@ mod lsp;
 mod security;
 mod syntax;
 mod theme;
+mod watcher;
 mod workbench;
 
 use std::borrow::Cow;

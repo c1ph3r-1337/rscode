@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -14,11 +14,16 @@ use gpui::{
 };
 
 use crate::config::{AppConfig, launch_terminal};
-use crate::editor::BufferState;
+use crate::editor::{BufferManager, BufferState};
 use crate::git::{GitState, file_diff_lines, scan_status};
-use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
+use crate::lsp::{
+    CodeActionItem, CompletionItem, Diagnostic, LocationItem, LspClient, LspEvent, LspStatus,
+    MOD_DEPRECATED, MOD_UNSAFE, TextEditItem, find_rust_analyzer, find_taplo_backend,
+    lsp_col_to_byte,
+};
 use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment, tokenize_toml_line};
 use crate::theme::ThemePalette;
+use crate::watcher::WorkspaceWatcher;
 
 #[derive(Clone, Debug)]
 struct TreeEntry {
@@ -51,6 +56,9 @@ enum ExtFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BottomTab {
     Output,
+    Problems,
+    References,
+    LspLog,
     Terminal,
 }
 
@@ -114,6 +122,14 @@ pub struct Workbench {
     overlay_hovered: Option<usize>,
     lsp: Option<Arc<LspClient>>,
     lsp_status: LspStatus,
+    taplo_lsp: Option<Arc<LspClient>>,
+    taplo_status: LspStatus,
+    taplo_backend_label: Option<&'static str>,
+    diagnostics_by_uri: HashMap<String, Vec<Diagnostic>>,
+    lsp_logs: VecDeque<String>,
+    references: Vec<LocationItem>,
+    watcher: Option<WorkspaceWatcher>,
+    buffer_mgr: BufferManager,
     hover_text: Option<String>,
     hover_pos: Option<(usize, usize)>,
     hover_word_key: Option<(usize, usize, usize)>,
@@ -127,6 +143,8 @@ pub struct Workbench {
     completion_scroll: usize,
     completion_navigated: bool,
     code_actions: Vec<CodeActionItem>,
+    code_actions_open: bool,
+    code_action_index: usize,
     status_toast: Option<String>,
     toast_tracked: Option<(String, Instant)>,
     extensions: Vec<ExtensionInfo>,
@@ -209,6 +227,14 @@ impl Workbench {
             overlay_hovered: None,
             lsp: None,
             lsp_status: LspStatus::Idle,
+            taplo_lsp: None,
+            taplo_status: LspStatus::Idle,
+            taplo_backend_label: find_taplo_backend().map(|b| b.label()),
+            diagnostics_by_uri: HashMap::new(),
+            lsp_logs: VecDeque::with_capacity(500),
+            references: Vec::new(),
+            watcher: None,
+            buffer_mgr: BufferManager::new(),
             hover_text: None,
             hover_pos: None,
             hover_word_key: None,
@@ -222,6 +248,8 @@ impl Workbench {
             completion_scroll: 0,
             completion_navigated: false,
             code_actions: Vec::new(),
+            code_actions_open: false,
+            code_action_index: 0,
             status_toast: None,
             toast_tracked: None,
             extensions,
@@ -297,6 +325,17 @@ impl Workbench {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
+                    if let Some(watcher) = &wb.watcher {
+                        let changes = watcher.poll_changes();
+                        if !changes.is_empty() {
+                            if let Some(c) = &wb.lsp {
+                                c.did_change_watched_files(&changes);
+                            }
+                            if let Some(c) = &wb.taplo_lsp {
+                                c.did_change_watched_files(&changes);
+                            }
+                        }
+                    }
                     let mut should_notify = is_busy;
                     if (wb.editor.is_some()
                         || wb.bottom_open
@@ -435,6 +474,7 @@ impl Workbench {
         self.expanded_dirs.clear();
         self.expanded_dirs.insert(abs.clone());
         self.workspace = Some(abs.clone());
+        self.watcher = WorkspaceWatcher::start(&abs).ok();
         self.config.push_recent_folder(&abs);
         self.config.save();
         self.rebuild_tree();
@@ -476,6 +516,12 @@ impl Workbench {
                 }
                 self.config.push_recent_file(&abs);
                 self.config.save();
+                if let Some(prev) = &self.editor
+                    && let Some(p) = &prev.path
+                    && p == &abs
+                {
+                    buf.scroll_line = prev.scroll_line;
+                }
                 if buf.is_rust() {
                     let cargo_root = self.cached_cargo_root(&abs);
                     buf.is_linked_rust = cargo_root.is_some();
@@ -496,6 +542,19 @@ impl Workbench {
                         self.hints_refresh_at = Some(Instant::now());
                     }
                 }
+                if buf.is_toml() {
+                    let root = self.workspace.clone().or_else(|| abs.parent().map(Path::to_path_buf));
+                    if let Some(root) = root {
+                        self.start_taplo_for(root);
+                    }
+                    if let Some(client) = &self.taplo_lsp {
+                        client.did_open(&abs, &buf.text());
+                    }
+                }
+                if let Some(prev) = self.editor.take() {
+                    self.buffer_mgr.open_or_focus(prev);
+                }
+                self.buffer_mgr.open_or_focus(buf.clone());
                 self.editor = Some(buf);
                 self.selected_ext_id = None;
                 self.selected_tree_path = Some(abs.clone());
@@ -505,6 +564,8 @@ impl Workbench {
                 self.completions.clear();
                 self.completion_index = 0;
                 self.code_actions.clear();
+                self.code_actions_open = false;
+                self.code_action_index = 0;
                 self.overlay = OverlayMode::None;
                 if abs.file_name().is_some_and(|n| n == "Cargo.toml") {
                     self.check_cargo_toml_crates(cx);
@@ -548,103 +609,216 @@ impl Workbench {
         }
     }
 
-    fn drain_lsp_events(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.lsp.clone() else { return };
-        let events = client.poll_events();
-        if events.is_empty() {
+    fn start_taplo_for(&mut self, root: PathBuf) {
+        if self.config.is_extension_disabled("tamasfe.even-better-toml") {
             return;
         }
+        if self.taplo_lsp.as_ref().is_some_and(|c| c.root == root) {
+            return;
+        }
+        let Some(backend) = find_taplo_backend() else {
+            self.taplo_backend_label = None;
+            self.taplo_status = LspStatus::Error("taplo / node server not found".into());
+            return;
+        };
+        self.taplo_backend_label = Some(backend.label());
+        self.taplo_lsp = None;
+        self.taplo_status = LspStatus::Starting;
+        let (cmd, args) = backend.command_and_args();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match LspClient::start_command(&cmd, &arg_refs, &root) {
+            Ok(client) => {
+                self.taplo_lsp = Some(Arc::new(client));
+            }
+            Err(err) => {
+                self.taplo_status = LspStatus::Error(err);
+            }
+        }
+    }
+
+    fn push_lsp_log(&mut self, server: &str, line: String) {
+        if self.lsp_logs.len() >= 500 {
+            self.lsp_logs.pop_front();
+        }
+        self.lsp_logs.push_back(format!("[{server}] {line}"));
+    }
+
+    fn apply_text_edits(&mut self, edits: &[TextEditItem], enc: crate::lsp::PositionEncoding) {
+        let Some(buf) = &mut self.editor else { return };
+        if edits.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<&TextEditItem> = edits.iter().collect();
+        sorted.sort_by(|a, b| (b.line, b.col).cmp(&(a.line, a.col)));
+        buf.snapshot_undo();
+        for ed in sorted {
+            let sl = ed.line.min(buf.lines.len().saturating_sub(1));
+            let el = ed.end_line.min(buf.lines.len().saturating_sub(1));
+            let sc = lsp_col_to_byte(&buf.lines[sl], ed.col, enc);
+            let ec = lsp_col_to_byte(&buf.lines[el], ed.end_col, enc);
+            if sl == el {
+                buf.lines[sl].replace_range(sc..ec.max(sc), &ed.new_text);
+            } else {
+                let prefix = buf.lines[sl][..sc].to_owned();
+                let suffix = buf.lines[el][ec..].to_owned();
+                let combined = format!("{prefix}{}{suffix}", ed.new_text);
+                let mut replacement: Vec<String> = combined.split('\n').map(str::to_owned).collect();
+                if replacement.is_empty() {
+                    replacement.push(String::new());
+                }
+                buf.lines.splice(sl..=el, replacement);
+            }
+        }
+        buf.dirty = true;
+        buf.clamp_cursor();
+        buf.refresh_derived();
+        self.last_edit_at = Some(Instant::now());
+        self.notify_lsp_change();
+    }
+
+    fn drain_lsp_events(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
-        for ev in events {
-            changed = true;
-            match ev {
-                LspEvent::Status(st) => {
-                    let is_ready = st == LspStatus::Ready;
-                    self.lsp_status = st;
-                    if is_ready
-                        && let Some(buf) = &self.editor
-                        && let Some(path) = &buf.path
-                        && buf.is_rust()
-                    {
-                        let text = buf.text();
-                        client.request_inlay_hints(path, &text);
-                        client.request_semantic_tokens(path);
-                        self.hints_refresh_at = Some(Instant::now());
-                    }
-                }
-                LspEvent::RefreshHints => {
-                    self.hints_refresh_at = Some(Instant::now());
-                }
-                LspEvent::Diagnostics { uri, items } => {
-                    if let Some(buf) = &mut self.editor
-                        && let Some(p) = &buf.path
-                        && crate::lsp::file_uri(p) == uri
-                    {
-                        buf.diagnostics = items;
-                    }
-                }
-                LspEvent::InlayHints { uri, version, request_gen, items } => {
-                    if let Some(buf) = &mut self.editor
-                        && let Some(p) = &buf.path
-                        && crate::lsp::file_uri(p) == uri
-                        && version >= client.current_doc_version(p)
-                        && request_gen >= client.latest_gen_for(&uri, "inlay")
-                    {
-                        buf.inlay_hints = items;
-                    }
-                }
-                LspEvent::SemanticTokens { uri, version, request_gen, items } => {
-                    if let Some(buf) = &mut self.editor
-                        && let Some(p) = &buf.path
-                        && crate::lsp::file_uri(p) == uri
-                        && version >= client.current_doc_version(p)
-                        && request_gen >= client.latest_gen_for(&uri, "semantic")
-                    {
-                        buf.semantic_tokens = items;
-                    }
-                }
-                LspEvent::Hover { uri, request_gen, text, line, col } => {
-                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
-                    if self.overlay == OverlayMode::None
-                        && !text.is_empty()
-                        && cur_uri.as_deref() == Some(uri.as_str())
-                        && request_gen >= client.latest_gen_for(&uri, "hover")
-                        && self.hover_word_key.is_none_or(|(hl, _, _)| hl == line)
-                    {
-                        self.hover_text = Some(text);
-                        self.hover_pos = Some((line, col));
-                        self.hover_scroll = 0;
-                        self.hover_clear_at = None;
-                    }
-                }
-                LspEvent::Completions { uri, request_gen, items } => {
-                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
-                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "completion") {
-                        self.completions = items;
-                        self.completion_index = 0;
-                        self.completion_scroll = 0;
-                        self.completion_navigated = false;
-                    }
-                }
-                LspEvent::Definition { uri, request_gen, path, line, col } => {
-                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
-                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "definition") {
-                        self.open_file(path, cx);
-                        if let Some(buf) = &mut self.editor {
-                            buf.cursor_line = line;
-                            buf.cursor_col = col;
-                            buf.clamp_cursor();
-                            buf.scroll_line = (line as f32 - 6.0).max(0.0);
+        let clients: Vec<(&'static str, Arc<LspClient>)> = [
+            self.lsp.clone().map(|c| ("rust-analyzer", c)),
+            self.taplo_lsp.clone().map(|c| ("taplo", c)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for (server, client) in clients {
+            let is_ra = server == "rust-analyzer";
+            let events = client.poll_events();
+            if events.is_empty() {
+                continue;
+            }
+            for ev in events {
+                changed = true;
+                match ev {
+                    LspEvent::Status(st) => {
+                        let is_ready = st == LspStatus::Ready;
+                        if is_ra {
+                            self.lsp_status = st;
+                        } else {
+                            self.taplo_status = st;
+                        }
+                        if is_ready
+                            && let Some(buf) = &self.editor
+                            && let Some(path) = &buf.path
+                            && ((is_ra && buf.is_rust()) || (!is_ra && buf.is_toml()))
+                        {
+                            let text = buf.text();
+                            client.did_open(path, &text);
+                            if is_ra {
+                                client.request_inlay_hints(path, &text);
+                                client.request_semantic_tokens(path);
+                                self.hints_refresh_at = Some(Instant::now());
+                            }
                         }
                     }
-                }
-                LspEvent::CodeActions { uri, request_gen, items } => {
-                    let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
-                    if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "code_action") {
-                        self.code_actions = items;
+                    LspEvent::RefreshHints => {
+                        if is_ra {
+                            self.hints_refresh_at = Some(Instant::now());
+                        }
+                    }
+                    LspEvent::Diagnostics { uri, items } => {
+                        if items.is_empty() {
+                            self.diagnostics_by_uri.remove(&uri);
+                        } else {
+                            self.diagnostics_by_uri.insert(uri.clone(), items.clone());
+                        }
+                        if let Some(buf) = &mut self.editor
+                            && let Some(p) = &buf.path
+                            && crate::lsp::file_uri(p) == uri
+                        {
+                            buf.diagnostics = items;
+                        }
+                    }
+                    LspEvent::InlayHints { uri, version, request_gen, items } => {
+                        if let Some(buf) = &mut self.editor
+                            && let Some(p) = &buf.path
+                            && crate::lsp::file_uri(p) == uri
+                            && version >= client.current_doc_version(p)
+                            && request_gen >= client.latest_gen_for(&uri, "inlay")
+                        {
+                            buf.inlay_hints = items;
+                        }
+                    }
+                    LspEvent::SemanticTokens { uri, version, request_gen, items } => {
+                        if let Some(buf) = &mut self.editor
+                            && let Some(p) = &buf.path
+                            && crate::lsp::file_uri(p) == uri
+                            && version >= client.current_doc_version(p)
+                            && request_gen >= client.latest_gen_for(&uri, "semantic")
+                        {
+                            buf.semantic_tokens = items;
+                        }
+                    }
+                    LspEvent::Hover { uri, request_gen, text, line, col } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if self.overlay == OverlayMode::None
+                            && !text.is_empty()
+                            && cur_uri.as_deref() == Some(uri.as_str())
+                            && request_gen >= client.latest_gen_for(&uri, "hover")
+                            && self.hover_word_key.is_none_or(|(hl, _, _)| hl == line)
+                        {
+                            self.hover_text = Some(text);
+                            self.hover_pos = Some((line, col));
+                            self.hover_scroll = 0;
+                            self.hover_clear_at = None;
+                        }
+                    }
+                    LspEvent::Completions { uri, request_gen, items } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "completion") {
+                            self.completions = items;
+                            self.completion_index = 0;
+                            self.completion_scroll = 0;
+                            self.completion_navigated = false;
+                        }
+                    }
+                    LspEvent::Definition { uri, request_gen, path, line, col } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "definition") {
+                            self.open_file(path, cx);
+                            if let Some(buf) = &mut self.editor {
+                                buf.cursor_line = line;
+                                buf.cursor_col = col;
+                                buf.clamp_cursor();
+                                buf.scroll_line = (line as f32 - 6.0).max(0.0);
+                            }
+                        }
+                    }
+                    LspEvent::References { uri, request_gen, items } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "references") {
+                            self.references = items;
+                            self.bottom_open = true;
+                            self.bottom_tab = BottomTab::References;
+                        }
+                    }
+                    LspEvent::Formatting { uri, request_gen, edits } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "formatting") {
+                            if edits.is_empty() {
+                                self.status_toast = Some("Already formatted".into());
+                            } else {
+                                let enc = client.position_encoding();
+                                self.apply_text_edits(&edits, enc);
+                                self.status_toast = Some("Formatted document".into());
+                            }
+                        }
+                    }
+                    LspEvent::CodeActions { uri, request_gen, items } => {
+                        let cur_uri = self.editor.as_ref().and_then(|e| e.path.as_ref()).map(|p| crate::lsp::file_uri(p));
+                        if cur_uri.as_deref() == Some(uri.as_str()) && request_gen >= client.latest_gen_for(&uri, "code_action") {
+                            self.code_actions = items;
+                            self.code_action_index = 0;
+                        }
+                    }
+                    LspEvent::Log(line) => {
+                        self.push_lsp_log(server, line);
                     }
                 }
-                LspEvent::Log(_) => {}
             }
         }
         if changed {
@@ -1257,10 +1431,11 @@ impl Workbench {
         match target_tab {
             BottomTab::Terminal => self.terminal_scroll = 0,
             BottomTab::Output => self.output_scroll = 0,
+            _ => {}
         }
         let mut cwd = cwd_override.unwrap_or_else(|| match target_tab {
             BottomTab::Terminal => self.terminal_cwd.clone().unwrap_or_else(|| self.current_cwd()),
-            BottomTab::Output => self.current_cwd(),
+            _ => self.current_cwd(),
         });
         // Handle `cd <path>` instantaneously without spawning a subshell!
         if target_tab == BottomTab::Terminal
@@ -1297,8 +1472,8 @@ impl Workbench {
         let gen_slot = self.run_gen.clone();
         let pgid_slot = self.run_pgid.clone();
         let lines = match target_tab {
-            BottomTab::Output => self.output_lines.clone(),
             BottomTab::Terminal => self.terminal_lines.clone(),
+            _ => self.output_lines.clone(),
         };
         let running = self.run_running.clone();
         let stdin_slot = self.run_stdin.clone();
@@ -1456,13 +1631,20 @@ impl Workbench {
     }
 
     fn notify_lsp_change(&mut self) {
-        if let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
+        if let Some(buf) = &self.editor
             && let Some(path) = &buf.path
-            && buf.is_rust()
         {
-            client.did_change(path, &buf.text());
-            // Debounce inlay hints & semantic tokens so rapid typing never floods rust-analyzer with -32801 cancels.
-            self.hints_refresh_at = Some(Instant::now());
+            if buf.is_rust()
+                && let Some(client) = &self.lsp
+            {
+                client.did_change(path, &buf.text());
+                // Debounce inlay hints & semantic tokens so rapid typing never floods rust-analyzer with -32801 cancels.
+                self.hints_refresh_at = Some(Instant::now());
+            } else if buf.is_toml()
+                && let Some(client) = &self.taplo_lsp
+            {
+                client.did_change(path, &buf.text());
+            }
         }
     }
 
@@ -2057,6 +2239,28 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if ctrl && !shift && key == "." {
+            if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
+                client.request_code_actions(p, buf.cursor_line, buf.cursor_col);
+                self.code_actions_open = true;
+                self.code_action_index = 0;
+                cx.notify();
+            }
+            return;
+        }
+        if shift && ev.keystroke.modifiers.alt && key.eq_ignore_ascii_case("f") {
+            let target = if buf.is_toml() { &self.taplo_lsp } else { &self.lsp };
+            if let (Some(client), Some(p)) = (target, &buf.path) {
+                client.request_formatting(p);
+            }
+            return;
+        }
+        if shift && key == "f12" {
+            if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
+                client.request_references(p, buf.cursor_line, buf.cursor_col);
+            }
+            return;
+        }
         if key == "f12" {
             if let (Some(client), Some(p)) = (&self.lsp, &buf.path) {
                 client.request_definition(p, buf.cursor_line, buf.cursor_col);
@@ -2073,6 +2277,7 @@ impl Workbench {
             self.completions.clear();
             self.completion_index = 0;
             self.code_actions.clear();
+            self.code_actions_open = false;
             if buf.find_open {
                 buf.close_find();
             }
@@ -2778,10 +2983,12 @@ impl Workbench {
                     let allow_br = !matches!(kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
                     out.push((text, self.token_color(kind), Self::token_is_italic(kind), false, allow_br));
                 } else {
-                    let (color, italic) = self.semantic_color(&span.token_type);
+                    let (color, base_italic) = self.semantic_color(&span.token_type);
+                    let italic = base_italic || span.has_mod(MOD_UNSAFE);
+                    let ul = span.mutable || span.has_mod(MOD_DEPRECATED);
                     // Keep `formatSpecifier` (`{}` / `{x}` inside strings) cyan instead of turning them into bracket-pair colors!
                     let allow_br = !matches!(&*span.token_type, "string" | "comment" | "formatSpecifier" | "escapeSequence");
-                    out.push((text, color, italic, span.mutable, allow_br));
+                    out.push((text, color, italic, ul, allow_br));
                 }
                 cursor = e;
             }
@@ -3363,7 +3570,25 @@ impl Workbench {
                     }
                     let slice_end = tok_pos + (next_src - src_pos);
                     if text.is_char_boundary(tok_pos) && text.is_char_boundary(slice_end) && slice_end > tok_pos {
+                        let squiggle = line_diags.and_then(|ds| {
+                            ds.iter().find(|d| {
+                                let sc = d.col.min(line.len());
+                                let ec = if d.end_line == line_idx { d.end_col.max(sc + 1) } else { line.len() };
+                                src_pos < ec && next_src > sc
+                            })
+                        });
+                        let prev_len = text_runs.len();
                         push_run(&mut visual_text, &mut text_runs, &text[tok_pos..slice_end], color, italic, underline, bg_hl);
+                        if let Some(d) = squiggle
+                            && text_runs.len() > prev_len
+                        {
+                            let sq_col = if d.severity == 1 { t.diag_error } else { t.diag_warn };
+                            text_runs[prev_len].underline = Some(UnderlineStyle {
+                                thickness: px(1.2),
+                                color: Some(sq_col.into()),
+                                wavy: true,
+                            });
+                        }
                     }
                     src_pos = next_src;
                     tok_pos = slice_end;
@@ -4056,25 +4281,103 @@ impl Workbench {
                     .children(ds.iter().map(|d| {
                         let is_err = d.severity == 1;
                         let msg = d.message.lines().take(3).collect::<Vec<_>>().join(" ");
+                        let label = match &d.code {
+                            Some(code) => format!("{msg} [{code}]"),
+                            None => msg,
+                        };
+                        let rel = d.related.first().cloned();
                         div()
                             .flex()
-                            .items_center()
-                            .gap(px(self.s(7.0)))
+                            .flex_col()
+                            .gap(px(self.s(2.0)))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .size(px(self.s(6.0)))
-                                    .rounded_full()
-                                    .bg(if is_err { t.diag_error } else { t.diag_warn }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(self.s(7.0)))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(self.s(6.0)))
+                                            .rounded_full()
+                                            .bg(if is_err { t.diag_error } else { t.diag_warn }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(self.s(11.5)))
+                                            .text_color(if is_err { t.diag_error } else { t.diag_warn })
+                                            .child(label),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(self.s(11.5)))
-                                    .text_color(if is_err { t.diag_error } else { t.diag_warn })
-                                    .child(msg),
-                            )
+                            .when_some(rel, |el, r| {
+                                el.child(
+                                    div()
+                                        .pl(px(self.s(13.0)))
+                                        .text_size(px(self.s(10.5)))
+                                        .text_color(t.fg_muted)
+                                        .child(r),
+                                )
+                            })
                     })),
             )
+        });
+
+        let code_actions_card = (self.code_actions_open && self.overlay == OverlayMode::None && !self.code_actions.is_empty()).then(|| {
+            let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= buf.cursor_line).count() as f32 * self.s(18.0);
+            let top = (top_pad + codelens_above + buf.cursor_line.saturating_sub(start) as f32 * line_h + line_h + self.s(2.0)).max(self.s(8.0));
+            let items = self.code_actions.clone();
+            let active_idx = self.code_action_index;
+            div()
+                .id("code-actions-popup")
+                .absolute()
+                .top(px(top))
+                .left(px(gutter_w + self.s(24.0)))
+                .min_w(px(self.s(280.0)))
+                .max_w(px(self.s(520.0)))
+                .py(px(self.s(4.0)))
+                .rounded(px(self.s(7.0)))
+                .border_1()
+                .border_color(rgba(0xffffff1a))
+                .bg(t.elevated_bg)
+                .shadow(vec![BoxShadow {
+                    color: rgba(0x00000099).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(items.into_iter().enumerate().map(|(idx, act)| {
+                    let selected = idx == active_idx;
+                    let title = act.title.clone();
+                    div()
+                        .id(("code-action-row", idx))
+                        .cursor_pointer()
+                        .px(px(self.s(10.0)))
+                        .py(px(self.s(5.0)))
+                        .bg(if selected { t.list_active } else { rgba(0x00000000) })
+                        .hover(|d| d.bg(t.list_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(self.s(8.0)))
+                        .text_size(px(self.s(12.0)))
+                        .text_color(t.fg)
+                        .child(div().text_color(t.accent).child("💡"))
+                        .child(title)
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.code_actions_open = false;
+                            if !act.edits.is_empty() {
+                                let enc = wb.lsp.as_ref().map(|c| c.position_encoding()).unwrap_or(crate::lsp::PositionEncoding::Utf16);
+                                wb.apply_text_edits(&act.edits, enc);
+                                wb.status_toast = Some(format!("Applied: {}", act.title));
+                            } else if let Some(cmd) = &act.command {
+                                wb.status_toast = Some(format!("Command: {cmd}"));
+                            }
+                            cx.notify();
+                        }))
+                }))
         });
 
         let hover_card = self.hover_text.as_ref().filter(|_| self.overlay == OverlayMode::None).map(|text| {
@@ -4489,6 +4792,7 @@ impl Workbench {
             .children(sticky_overlay)
             .children(find_bar)
             .children(diag_hover_card)
+            .children(code_actions_card)
             .children(hover_card)
             .children(completion_card)
     }
@@ -5544,6 +5848,194 @@ impl Workbench {
             )
     }
 
+    fn diagnostic_counts(&self) -> (usize, usize) {
+        let mut errs = 0usize;
+        let mut warns = 0usize;
+        for ds in self.diagnostics_by_uri.values() {
+            for d in ds {
+                if d.severity == 1 {
+                    errs += 1;
+                } else if d.severity == 2 {
+                    warns += 1;
+                }
+            }
+        }
+        (errs, warns)
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let tabs = self.buffer_mgr.tab_summaries();
+        if tabs.len() < 2 {
+            return None;
+        }
+        let t = &self.theme;
+        let active_path = self.editor.as_ref().and_then(|b| b.path.clone());
+        Some(
+            div()
+                .h(px(self.s(28.0)))
+                .w_full()
+                .flex_none()
+                .bg(t.panel_bg)
+                .border_b_1()
+                .border_color(rgba(0xffffff0f))
+                .px(px(self.s(8.0)))
+                .flex()
+                .items_center()
+                .gap(px(self.s(2.0)))
+                .overflow_hidden()
+                .children(tabs.into_iter().map(|(idx, path, name, dirty, _)| {
+                    let is_active = active_path.as_ref() == Some(&path);
+                    let open_p = path.clone();
+                    div()
+                        .id(("tab-item", idx))
+                        .cursor_pointer()
+                        .h(px(self.s(24.0)))
+                        .px(px(self.s(10.0)))
+                        .rounded(px(self.s(5.0)))
+                        .bg(if is_active { t.editor_bg } else { rgba(0x00000000) })
+                        .hover(|d| d.bg(t.list_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(self.s(6.0)))
+                        .text_size(px(self.s(11.5)))
+                        .text_color(if is_active { t.fg } else { t.fg_muted })
+                        .child(if dirty { format!("{name} •") } else { name })
+                        .child(
+                            div()
+                                .id(("tab-close", idx))
+                                .cursor_pointer()
+                                .text_size(px(self.s(10.5)))
+                                .text_color(t.fg_muted)
+                                .hover(|d| d.text_color(t.fg))
+                                .child("×")
+                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let closed = wb.buffer_mgr.close_at(idx);
+                                    if let Some(p) = closed {
+                                        if let Some(c) = &wb.lsp {
+                                            c.did_close(&p);
+                                        }
+                                        if let Some(c) = &wb.taplo_lsp {
+                                            c.did_close(&p);
+                                        }
+                                        if wb.editor.as_ref().and_then(|e| e.path.as_ref()) == Some(&p) {
+                                            wb.editor = wb.buffer_mgr.active_buf().cloned();
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            wb.open_file(open_p.clone(), cx);
+                        }))
+                })),
+        )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.theme;
+        let (errs, warns) = self.diagnostic_counts();
+        let (ln, col, lang, enc) = if let Some(b) = &self.editor {
+            let l = b.language_id();
+            let enc = if b.is_toml() {
+                self.taplo_lsp.as_ref().map(|c| c.position_encoding())
+            } else {
+                self.lsp.as_ref().map(|c| c.position_encoding())
+            };
+            let enc_lbl = match enc {
+                Some(crate::lsp::PositionEncoding::Utf8) => "UTF-8",
+                Some(crate::lsp::PositionEncoding::Utf16) => "UTF-16",
+                None => "UTF-8",
+            };
+            let lang_lbl = match l {
+                "rust" => "Rust",
+                "toml" => "TOML",
+                _ => "Plain Text",
+            };
+            (b.cursor_line + 1, b.cursor_col + 1, lang_lbl, enc_lbl)
+        } else {
+            (0, 0, "", "UTF-8")
+        };
+        let is_toml = self.editor.as_ref().is_some_and(BufferState::is_toml);
+        let lsp_badge = if is_toml {
+            let st = match &self.taplo_status {
+                LspStatus::Idle => match self.taplo_backend_label {
+                    Some(_) => "Taplo idle".to_owned(),
+                    None => "TOML native".to_owned(),
+                },
+                LspStatus::Starting => "Taplo starting…".to_owned(),
+                LspStatus::Indexing(m) => format!("Taplo: {m}"),
+                LspStatus::Ready => "Taplo ready".to_owned(),
+                LspStatus::Error(e) => format!("Taplo: {e}"),
+            };
+            st
+        } else {
+            match &self.lsp_status {
+                LspStatus::Idle => "RA idle".to_owned(),
+                LspStatus::Starting => "RA starting…".to_owned(),
+                LspStatus::Indexing(m) => format!("RA: {m}"),
+                LspStatus::Ready => "rust-analyzer".to_owned(),
+                LspStatus::Error(e) => format!("RA: {e}"),
+            }
+        };
+        div()
+            .h(px(self.s(22.0)))
+            .w_full()
+            .flex_none()
+            .bg(t.panel_bg)
+            .border_t_1()
+            .border_color(rgba(0xffffff0f))
+            .px(px(self.s(12.0)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(self.s(10.5)))
+            .text_color(t.fg_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.s(14.0)))
+                    .child(
+                        div()
+                            .id("status-lsp")
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(t.fg))
+                            .child(lsp_badge)
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_open = true;
+                                wb.bottom_tab = BottomTab::LspLog;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("status-problems")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(8.0)))
+                            .hover(|d| d.text_color(t.fg))
+                            .child(div().text_color(if errs > 0 { t.diag_error } else { t.fg_muted }).child(format!("⊗ {errs}")))
+                            .child(div().text_color(if warns > 0 { t.diag_warn } else { t.fg_muted }).child(format!("△ {warns}")))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_open = true;
+                                wb.bottom_tab = BottomTab::Problems;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.s(14.0)))
+                    .when(ln > 0, |el| el.child(format!("Ln {ln}, Col {col}")))
+                    .child(enc)
+                    .when(!lang.is_empty(), |el| el.child(lang)),
+            )
+    }
+
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let tab = self.bottom_tab;
@@ -5553,6 +6045,13 @@ impl Workbench {
             BottomTab::Output if show_output_input => 7,
             BottomTab::Output => 8,
             BottomTab::Terminal => 7,
+            BottomTab::Problems | BottomTab::References | BottomTab::LspLog => 8,
+        };
+        let (total_errs, total_warns) = self.diagnostic_counts();
+        let problems_label = if total_errs + total_warns > 0 {
+            format!("Problems ({total_errs}/{total_warns})")
+        } else {
+            "Problems".to_owned()
         };
         let (total_lines, scroll_off, lines): (usize, usize, Vec<String>) = match tab {
             BottomTab::Output => {
@@ -5573,6 +6072,33 @@ impl Workbench {
                 let start = end.saturating_sub(vis_rows);
                 (total, off, guard[start..end].to_vec())
             }
+            BottomTab::LspLog => {
+                let total = self.lsp_logs.len();
+                let start = total.saturating_sub(vis_rows);
+                (total, 0, self.lsp_logs.iter().skip(start).cloned().collect())
+            }
+            BottomTab::Problems => (0, 0, Vec::new()),
+            BottomTab::References => (0, 0, Vec::new()),
+        };
+        let problem_rows: Vec<(PathBuf, usize, usize, u8, String)> = if tab == BottomTab::Problems {
+            let mut out = Vec::new();
+            for (uri, ds) in &self.diagnostics_by_uri {
+                let Some(path) = crate::lsp::uri_to_path(uri) else { continue };
+                for d in ds {
+                    let first = d.message.lines().next().unwrap_or("").to_owned();
+                    let code = d.code.as_deref().map(|c| format!(" [{c}]")).unwrap_or_default();
+                    out.push((path.clone(), d.line, d.col, d.severity, format!("{first}{code}")));
+                }
+            }
+            out.sort_by(|a, b| (a.3, &a.0, a.1).cmp(&(b.3, &b.0, b.1)));
+            out.into_iter().take(vis_rows).collect()
+        } else {
+            Vec::new()
+        };
+        let ref_rows: Vec<LocationItem> = if tab == BottomTab::References {
+            self.references.iter().take(vis_rows).cloned().collect()
+        } else {
+            Vec::new()
         };
         let max_scroll = total_lines.saturating_sub(vis_rows);
         let row_h = self.s(20.0);
@@ -5633,6 +6159,35 @@ impl Workbench {
                                 wb.bottom_tab = BottomTab::Output;
                                 wb.terminal_focused = false;
                                 wb.output_focused = *wb.run_running.lock().unwrap();
+                                cx.notify();
+                            })))
+                            .child(
+                                div()
+                                    .id("tab-problems")
+                                    .cursor_pointer()
+                                    .pb(px(self.s(3.0)))
+                                    .border_b_1()
+                                    .border_color(if tab == BottomTab::Problems { t.accent } else { rgba(0x00000000) })
+                                    .text_size(px(self.s(11.5)))
+                                    .text_color(if tab == BottomTab::Problems { t.fg } else { t.fg_muted })
+                                    .child(problems_label)
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.bottom_tab = BottomTab::Problems;
+                                        wb.terminal_focused = false;
+                                        wb.output_focused = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(tab_btn("tab-references", "References", tab == BottomTab::References).on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_tab = BottomTab::References;
+                                wb.terminal_focused = false;
+                                wb.output_focused = false;
+                                cx.notify();
+                            })))
+                            .child(tab_btn("tab-lsp-log", "LSP Log", tab == BottomTab::LspLog).on_click(cx.listener(|wb, _, _, cx| {
+                                wb.bottom_tab = BottomTab::LspLog;
+                                wb.terminal_focused = false;
+                                wb.output_focused = false;
                                 cx.notify();
                             })))
                             .child(tab_btn("tab-terminal", "Terminal", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
@@ -5716,9 +6271,59 @@ impl Workbench {
                         let slot = match wb.bottom_tab {
                             BottomTab::Output => &mut wb.output_scroll,
                             BottomTab::Terminal => &mut wb.terminal_scroll,
+                            BottomTab::Problems | BottomTab::References | BottomTab::LspLog => return,
                         };
                         *slot = (*slot as isize + dy).clamp(0, max_scroll as isize) as usize;
                         cx.notify();
+                    }))
+                    .children(problem_rows.into_iter().enumerate().map(|(i, (path, line, col, sev, msg))| {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let fg = if sev == 1 { t.diag_error } else { t.diag_warn };
+                        div()
+                            .id(("prob-row", i))
+                            .cursor_pointer()
+                            .h(px(row_h))
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(10.0)))
+                            .hover(|d| d.bg(t.list_hover))
+                            .child(div().text_color(fg).child(if sev == 1 { "●" } else { "▲" }))
+                            .child(div().text_color(t.fg_muted).child(format!("{name}:{}:{}", line + 1, col + 1)))
+                            .child(div().text_color(t.fg).child(msg))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.open_file(path.clone(), cx);
+                                if let Some(b) = &mut wb.editor {
+                                    b.cursor_line = line;
+                                    b.cursor_col = col;
+                                    b.clamp_cursor();
+                                    b.scroll_line = (line as f32 - 6.0).max(0.0);
+                                }
+                                cx.notify();
+                            }))
+                    }))
+                    .children(ref_rows.into_iter().enumerate().map(|(i, loc)| {
+                        let name = loc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let p = loc.path.clone();
+                        div()
+                            .id(("ref-row", i))
+                            .cursor_pointer()
+                            .h(px(row_h))
+                            .flex()
+                            .items_center()
+                            .gap(px(self.s(10.0)))
+                            .hover(|d| d.bg(t.list_hover))
+                            .child(div().text_color(t.accent).child("→"))
+                            .child(div().text_color(t.fg_muted).child(format!("{name}:{}:{}", loc.line + 1, loc.col + 1)))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.open_file(p.clone(), cx);
+                                if let Some(b) = &mut wb.editor {
+                                    b.cursor_line = loc.line;
+                                    b.cursor_col = loc.col;
+                                    b.clamp_cursor();
+                                    b.scroll_line = (loc.line as f32 - 6.0).max(0.0);
+                                }
+                                cx.notify();
+                            }))
                     }))
                     .children(lines.into_iter().map(|line| {
                         let color = if line.starts_with("error") || line.starts_with("Exited ") || line.starts_with("Failed") {
@@ -7146,7 +7751,16 @@ fn discover_extensions(active_theme: &str) -> Vec<ExtensionInfo> {
             let raw_display = pkg["displayName"].as_str().unwrap_or(fallback_name);
             let name = if raw_display.starts_with('%') { fallback_name.to_owned() } else { raw_display.to_owned() };
             let raw_desc = pkg["description"].as_str().unwrap_or("");
-            let description = if raw_desc.starts_with('%') { String::new() } else { raw_desc.to_owned() };
+            let description = if id.eq_ignore_ascii_case("tamasfe.even-better-toml") {
+                match find_taplo_backend() {
+                    Some(b) => format!("Native TOML tokenizer + Taplo LSP ({}).", b.label()),
+                    None => "Native TOML tokenizer active. Install `taplo` or `node` for full LSP schema diagnostics & formatting.".into(),
+                }
+            } else if raw_desc.starts_with('%') {
+                String::new()
+            } else {
+                raw_desc.to_owned()
+            };
             let categories: Vec<String> = pkg["categories"]
                 .as_array()
                 .into_iter()
@@ -7390,6 +8004,7 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .child(self.render_header(cx))
+            .children(self.render_tab_bar(cx))
             .child(div().flex_1().min_h_0().flex().child(main_area))
             .when(self.bottom_open, |el| el.child(self.render_bottom_panel(cx)));
         let resize_handle = div()
@@ -7471,12 +8086,13 @@ impl Render for Workbench {
             )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(root_row)
+            .child(self.render_status_bar(cx))
             .children(self.render_window_title())
             .children(self.render_overlay(window, cx))
             .children(self.render_context_menu(window, cx))
             .children(self.render_editor_context_menu(window, cx))
             .when_some(self.status_toast.clone(), |el, msg| {
-                let bottom_off = if self.bottom_open { self.s(232.0) } else { self.s(14.0) };
+                let bottom_off = if self.bottom_open { self.s(254.0) } else { self.s(36.0) };
                 el.child(
                     div()
                         .id("status-toast")
