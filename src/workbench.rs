@@ -17,7 +17,7 @@ use crate::config::{AppConfig, launch_terminal};
 use crate::editor::BufferState;
 use crate::git::{GitState, file_diff_lines, scan_status};
 use crate::lsp::{CodeActionItem, CompletionItem, LspClient, LspEvent, LspStatus, find_rust_analyzer};
-use crate::syntax::{TokenKind, closing_brace_label, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line};
+use crate::syntax::{TokenKind, closing_brace_label, infer_local_let_hints, main_fn_lines, sticky_headers_for, tokenize_line, tokenize_string_fragment};
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug)]
@@ -2174,8 +2174,9 @@ impl Workbench {
             if e > s {
                 let text: String = chars[s..e].iter().collect();
                 if span.token_type == "string" {
-                    // Always sub-highlight `{}` / `{var}` placeholders and `\n` / `\t` escapes inside strings in cyan.
-                    for tok in tokenize_line(&text) {
+                    // Always sub-highlight `{}` / `{var}` placeholders and `\n` / `\t` escapes inside strings in cyan,
+                    // even when rust-analyzer splits a string across multiple spans without surrounding quotes.
+                    for tok in tokenize_string_fragment(&text) {
                         let col = if matches!(tok.kind, TokenKind::FormatPlaceholder) {
                             t.syn_punct
                         } else {
@@ -2184,10 +2185,20 @@ impl Workbench {
                         out.push((tok.text, col, false, false));
                     }
                 } else if span.token_type == "unresolvedReference" {
-                    // In unlinked scratch files, rust-analyzer emits `unresolvedReference` for `i32`/`io`/etc. — use fallback rules!
+                    // In unlinked scratch files, rust-analyzer emits `unresolvedReference` for `i32`/`io`/etc. — use fallback rules
+                    // and peek past the span for `::` (namespace) or `(` (function call).
+                    let next_is_path = chars.get(e..e + 2) == Some(&[':', ':']);
+                    let next_is_call = chars.get(e) == Some(&'(');
                     for tok in tokenize_line(&text) {
-                        let allow_br = !matches!(tok.kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
-                        out.push((tok.text, self.token_color(tok.kind), Self::token_is_italic(tok.kind), allow_br));
+                        let kind = if tok.kind == TokenKind::Plain && next_is_path {
+                            TokenKind::Type
+                        } else if tok.kind == TokenKind::Plain && next_is_call {
+                            TokenKind::Func
+                        } else {
+                            tok.kind
+                        };
+                        let allow_br = !matches!(kind, TokenKind::String | TokenKind::Comment | TokenKind::FormatPlaceholder);
+                        out.push((tok.text, self.token_color(kind), Self::token_is_italic(kind), allow_br));
                     }
                 } else {
                     let (color, italic) = self.semantic_color(&span.token_type);

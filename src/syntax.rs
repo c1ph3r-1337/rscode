@@ -42,6 +42,56 @@ const RUST_PRIMITIVES: &[&str] = &[
     "f32", "f64", "bool", "char", "str",
 ];
 
+/// Splits a double-quoted string (or a split semantic-token fragment of one, even without
+/// surrounding quotes) into `TokenKind::String` and `TokenKind::FormatPlaceholder` spans
+/// covering `{}` / `{var}` format placeholders and escape sequences (`\n`, `\t`, `\xNN`, `\u{...}`).
+pub fn tokenize_string_fragment(s: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let esc_end = if bytes[i + 1] == b'x' && i + 4 <= bytes.len() {
+                i + 4
+            } else if bytes[i + 1] == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                s[i + 2..].find('}').map(|rel| i + 2 + rel + 1).unwrap_or(i + 2)
+            } else {
+                i + 2
+            };
+            if i > seg_start {
+                out.push(Span { text: s[seg_start..i].to_owned(), kind: TokenKind::String });
+            }
+            out.push(Span { text: s[i..esc_end].to_owned(), kind: TokenKind::FormatPlaceholder });
+            i = esc_end;
+            seg_start = i;
+            continue;
+        }
+        // Highlight Rust format placeholders (`{}`, `{guess}`, `{:?}`) in cyan inside double-quoted strings!
+        if bytes[i] == b'{' {
+            if let Some(rel_end) = s[i..].find('}') {
+                let end = i + rel_end + 1;
+                let inner = &s[i + 1..end - 1];
+                if inner.is_empty() || inner.chars().all(|c| c.is_alphanumeric() || "_:?.<>".contains(c)) {
+                    if i > seg_start {
+                        out.push(Span { text: s[seg_start..i].to_owned(), kind: TokenKind::String });
+                    }
+                    out.push(Span { text: s[i..end].to_owned(), kind: TokenKind::FormatPlaceholder });
+                    i = end;
+                    seg_start = i;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    if i > seg_start {
+        out.push(Span { text: s[seg_start..i].to_owned(), kind: TokenKind::String });
+    }
+    out
+}
+
 /// Fast single-line syntax tokenizer tuned for Rust (and works nicely for C/JS/TS/Py/TOML).
 pub fn tokenize_line(line: &str) -> Vec<Span> {
     let mut out = Vec::new();
@@ -57,43 +107,10 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
             let quote = b;
             let start = i;
             i += 1;
-            let mut seg_start = start;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    if quote == b'"' {
-                        let esc_end = if bytes[i + 1] == b'x' && i + 4 <= bytes.len() {
-                            i + 4
-                        } else if bytes[i + 1] == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
-                            line[i + 2..].find('}').map(|rel| i + 2 + rel + 1).unwrap_or(i + 2)
-                        } else {
-                            i + 2
-                        };
-                        if i > seg_start {
-                            out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
-                        }
-                        out.push(Span { text: line[i..esc_end].to_owned(), kind: TokenKind::FormatPlaceholder });
-                        i = esc_end;
-                        seg_start = i;
-                        continue;
-                    }
                     i += 2;
                     continue;
-                }
-                // Highlight Rust format placeholders (`{}`, `{guess}`, `{:?}`) in cyan inside double-quoted strings!
-                if quote == b'"' && bytes[i] == b'{' {
-                    if let Some(rel_end) = line[i..].find('}') {
-                        let end = i + rel_end + 1;
-                        let inner = &line[i + 1..end - 1];
-                        if inner.is_empty() || inner.chars().all(|c| c.is_alphanumeric() || "_:?.<>".contains(c)) {
-                            if i > seg_start {
-                                out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
-                            }
-                            out.push(Span { text: line[i..end].to_owned(), kind: TokenKind::FormatPlaceholder });
-                            i = end;
-                            seg_start = i;
-                            continue;
-                        }
-                    }
                 }
                 let c = bytes[i];
                 i += 1;
@@ -101,8 +118,10 @@ pub fn tokenize_line(line: &str) -> Vec<Span> {
                     break;
                 }
             }
-            if i > seg_start {
-                out.push(Span { text: line[seg_start..i].to_owned(), kind: TokenKind::String });
+            if quote == b'"' {
+                out.extend(tokenize_string_fragment(&line[start..i]));
+            } else {
+                out.push(Span { text: line[start..i].to_owned(), kind: TokenKind::String });
             }
             continue;
         }
@@ -406,5 +425,9 @@ mod tests {
         let toks3 = tokenize_line("println!(\"hi {x} \\n\");");
         assert!(toks3.iter().any(|t| t.text == "{x}" && t.kind == TokenKind::FormatPlaceholder));
         assert!(toks3.iter().any(|t| t.text == "\\n" && t.kind == TokenKind::FormatPlaceholder));
+        // Split semantic-token fragment without leading quote (e.g. tail after `{}` formatSpecifier)
+        let frag = tokenize_string_fragment("!!!! \\n\"");
+        assert!(frag.iter().any(|t| t.text == "\\n" && t.kind == TokenKind::FormatPlaceholder));
+        assert!(frag.iter().any(|t| t.text == "!!!! " && t.kind == TokenKind::String));
     }
 }
