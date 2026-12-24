@@ -359,6 +359,29 @@ fn infer_expr_type(expr: &str) -> Option<&'static str> {
     None
 }
 
+/// Returns full-line fallback token kinds mapped to `(char_start, char_end, TokenKind)` so
+/// gaps and `unresolvedReference` spans from `rust-analyzer` keep full-line syntactic context
+/// (macros like `println!`, namespaces like `io::`, calls like `foo()`, primitives like `i32`).
+pub fn tokenize_line_char_spans(line: &str) -> Vec<(usize, usize, TokenKind)> {
+    let mut out = Vec::new();
+    let mut cpos = 0usize;
+    for tok in tokenize_line(line) {
+        let len = tok.text.chars().count();
+        out.push((cpos, cpos + len, tok.kind));
+        cpos += len;
+    }
+    out
+}
+
+/// Resolves the fallback `TokenKind` for a char span `[start, end)` using full-line context.
+pub fn fallback_kind_for_span(spans: &[(usize, usize, TokenKind)], start: usize, end: usize) -> TokenKind {
+    spans
+        .iter()
+        .find(|&&(s, e, _)| s <= start && start < e || (start < e && s < end))
+        .map(|&(_, _, k)| k)
+        .unwrap_or(TokenKind::Plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +452,21 @@ mod tests {
         let frag = tokenize_string_fragment("!!!! \\n\"");
         assert!(frag.iter().any(|t| t.text == "\\n" && t.kind == TokenKind::FormatPlaceholder));
         assert!(frag.iter().any(|t| t.text == "!!!! " && t.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn full_line_fallback_preserves_macro_namespace_call_and_primitive() {
+        let macro_line = "    println!(\"hello\");";
+        let ms = tokenize_line_char_spans(macro_line);
+        assert_eq!(fallback_kind_for_span(&ms, 4, 11), TokenKind::Macro);
+        let ns_line = "io::stdout().flush()";
+        let ns = tokenize_line_char_spans(ns_line);
+        assert_eq!(fallback_kind_for_span(&ns, 0, 2), TokenKind::Type);
+        assert_eq!(fallback_kind_for_span(&ns, 4, 10), TokenKind::Func);
+        assert_eq!(fallback_kind_for_span(&ns, 13, 18), TokenKind::Func);
+        let prim_line = "let random: i32 = 32;";
+        let ps = tokenize_line_char_spans(prim_line);
+        assert_eq!(fallback_kind_for_span(&ps, 0, 3), TokenKind::Keyword);
+        assert_eq!(fallback_kind_for_span(&ps, 12, 15), TokenKind::Type);
     }
 }
