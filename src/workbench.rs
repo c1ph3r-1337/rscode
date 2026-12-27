@@ -4424,6 +4424,22 @@ impl Workbench {
                 )
         });
 
+        // Shared dynamic editor viewport metrics so all popups stay strictly inside the window at any size.
+        let vp_sz = window.viewport_size();
+        let vp_w_cur = f32::from(vp_sz.width);
+        let vp_h_cur = f32::from(vp_sz.height);
+        let sidebar_w_cur = if self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some()) {
+            self.s(self.config.sidebar_width) + 6.0
+        } else {
+            0.0
+        };
+        let editor_w_cur = (vp_w_cur - sidebar_w_cur).max(self.s(220.0));
+        let bottom_h_cur = if self.bottom_open { self.s(self.config.bottom_height) } else { 0.0 };
+        let status_h_cur = if self.config.status_bar_visible { self.s(22.0) } else { 0.0 };
+        let popup_left_base = (gutter_w + self.s(10.0)).min((editor_w_cur - self.s(140.0)).max(self.s(8.0)));
+        let popup_max_w = (editor_w_cur - popup_left_base - self.s(16.0)).clamp(self.s(140.0), self.s(820.0));
+        let popup_bottom_limit = (vp_h_cur - self.s(36.0) - status_h_cur - bottom_h_cur - self.s(8.0)).max(self.s(64.0));
+
         // Hover tooltip / diagnostic hover popup / completions / code actions popups.
         let diag_hover_card = self.hovered_diag_line.and_then(|dline| {
             let ds = diag_by_line.get(&dline)?;
@@ -4431,20 +4447,33 @@ impl Workbench {
                 return None;
             }
             let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= dline).count() as f32 * self.s(18.0);
-            let row_y = top_pad + codelens_above + (dline.saturating_sub(start)) as f32 * line_h + line_h + self.s(2.0);
-            let vp_h = f32::from(window.viewport_size().height);
-            let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
-            let max_y = (vp_h - self.s(36.0) - bottom_h - self.s(80.0)).max(self.s(24.0));
-            let top = row_y.min(max_y).max(self.s(8.0));
+            let line_top = top_pad + codelens_above + (dline.saturating_sub(start)) as f32 * line_h;
+            let row_y = line_top + line_h + self.s(2.0);
+            let max_w = popup_max_w.min(self.s(620.0));
+            let avail_below = (popup_bottom_limit - row_y).max(0.0);
+            let top = if avail_below >= self.s(84.0) || avail_below >= line_top {
+                row_y.min((popup_bottom_limit - self.s(44.0)).max(self.s(8.0)))
+            } else {
+                (line_top - self.s(96.0)).max(self.s(8.0))
+            };
+            let max_h = if top >= row_y {
+                avail_below.clamp(self.s(44.0), (popup_bottom_limit * 0.55).max(self.s(120.0)))
+            } else {
+                (line_top - self.s(8.0)).clamp(self.s(44.0), (popup_bottom_limit * 0.55).max(self.s(120.0)))
+            };
             Some(
                 div()
                     .absolute()
                     .top(px(top))
-                    .left(px(gutter_w + self.s(12.0)))
-                    .max_w(px(self.s(560.0)))
+                    .left(px(popup_left_base))
+                    .max_w(px(max_w))
+                    .max_h(px(max_h))
+                    .overflow_hidden()
                     .px(px(self.s(10.0)))
                     .py(px(self.s(7.0)))
                     .rounded(px(self.s(7.0)))
+                    .border_1()
+                    .border_color(rgba(0xffffff1a))
                     .bg(t.elevated_bg)
                     .shadow(vec![BoxShadow {
                         color: rgba(0x00000088).into(),
@@ -4465,24 +4494,32 @@ impl Workbench {
                         };
                         let rel = d.related.first().cloned();
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(self.s(2.0)))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(px(self.s(7.0)))
                                     .child(
                                         div()
                                             .flex_none()
+                                            .mt(px(self.s(5.0)))
                                             .size(px(self.s(6.0)))
                                             .rounded_full()
                                             .bg(if is_err { t.diag_error } else { t.diag_warn }),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(px(self.s(11.5)))
+                                            .line_height(px(self.s(16.0)))
                                             .text_color(if is_err { t.diag_error } else { t.diag_warn })
                                             .child(label),
                                     ),
@@ -4490,8 +4527,11 @@ impl Workbench {
                             .when_some(rel, |el, r| {
                                 el.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .pl(px(self.s(13.0)))
                                         .text_size(px(self.s(10.5)))
+                                        .line_height(px(self.s(14.5)))
                                         .text_color(t.fg_muted)
                                         .child(r),
                                 )
@@ -4502,16 +4542,21 @@ impl Workbench {
 
         let code_actions_card = (self.code_actions_open && self.overlay == OverlayMode::None && !self.code_actions.is_empty()).then(|| {
             let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= buf.cursor_line).count() as f32 * self.s(18.0);
-            let top = (top_pad + codelens_above + buf.cursor_line.saturating_sub(start) as f32 * line_h + line_h + self.s(2.0)).max(self.s(8.0));
+            let line_top = top_pad + codelens_above + buf.cursor_line.saturating_sub(start) as f32 * line_h;
+            let top = (line_top + line_h + self.s(2.0)).min((popup_bottom_limit - self.s(60.0)).max(self.s(8.0))).max(self.s(8.0));
+            let ca_max_w = popup_max_w.min(self.s(520.0));
+            let ca_min_w = self.s(220.0).min(ca_max_w);
             let items = self.code_actions.clone();
             let active_idx = self.code_action_index;
             div()
                 .id("code-actions-popup")
                 .absolute()
                 .top(px(top))
-                .left(px(gutter_w + self.s(24.0)))
-                .min_w(px(self.s(280.0)))
-                .max_w(px(self.s(520.0)))
+                .left(px(popup_left_base))
+                .min_w(px(ca_min_w))
+                .max_w(px(ca_max_w))
+                .max_h(px((popup_bottom_limit - top).max(self.s(60.0))))
+                .overflow_hidden()
                 .py(px(self.s(4.0)))
                 .rounded(px(self.s(7.0)))
                 .border_1()
@@ -4532,6 +4577,8 @@ impl Workbench {
                     let title = act.title.clone();
                     div()
                         .id(("code-action-row", idx))
+                        .w_full()
+                        .min_w_0()
                         .cursor_pointer()
                         .px(px(self.s(10.0)))
                         .py(px(self.s(5.0)))
@@ -4542,8 +4589,8 @@ impl Workbench {
                         .gap(px(self.s(8.0)))
                         .text_size(px(self.s(12.0)))
                         .text_color(t.fg)
-                        .child(div().text_color(t.accent).child("💡"))
-                        .child(title)
+                        .child(div().flex_none().text_color(t.accent).child("💡"))
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                         .on_click(cx.listener(move |wb, _, _, cx| {
                             wb.code_actions_open = false;
                             if !act.edits.is_empty() {
@@ -4562,32 +4609,24 @@ impl Workbench {
             let (hline, hcol) = self.hover_pos.unwrap_or((buf.cursor_line, 0));
             let codelens_above = main_lines.iter().filter(|&&ml| ml >= start && ml <= hline).count() as f32 * self.s(18.0);
             let line_top = top_pad + codelens_above + (hline.saturating_sub(start)) as f32 * line_h;
-            let vp = window.viewport_size();
-            let vp_h = f32::from(vp.height);
-            let sidebar_w = if self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some()) {
-                self.s(self.config.sidebar_width) + 6.0
-            } else {
-                0.0
-            };
-            let editor_w = (f32::from(vp.width) - sidebar_w).max(self.s(360.0));
-            let bottom_h = if self.bottom_open { self.s(220.0) } else { 0.0 };
-            let avail_h = (vp_h - self.s(36.0) - bottom_h - self.s(12.0)).max(self.s(140.0));
-            let max_card_h = (avail_h * 0.68).clamp(self.s(180.0), self.s(520.0));
-            let max_card_w = (editor_w - gutter_w - self.s(32.0)).clamp(self.s(300.0), self.s(820.0));
+            let editor_w = editor_w_cur;
+            let avail_h = (popup_bottom_limit - self.s(4.0)).max(self.s(120.0));
+            let max_card_h = (avail_h * 0.68).clamp(self.s(120.0), self.s(520.0));
+            let max_card_w = popup_max_w;
             // Flush against the hovered line (zero dead gap!) so the mouse enters the card smoothly.
-            let space_below = (vp_h - self.s(36.0) - bottom_h - (line_top + line_h)).max(0.0);
-            let top = if space_below >= self.s(160.0) || space_below >= line_top {
+            let space_below = (popup_bottom_limit - (line_top + line_h)).max(0.0);
+            let top = if space_below >= self.s(140.0) || space_below >= line_top {
                 line_top + line_h
             } else {
                 (line_top - max_card_h).max(self.s(4.0))
             };
             let eff_max_h = if top >= line_top + line_h {
-                space_below.clamp(self.s(120.0), max_card_h)
+                space_below.clamp(self.s(80.0), max_card_h)
             } else {
-                (line_top - self.s(4.0)).clamp(self.s(120.0), max_card_h)
+                (line_top - self.s(4.0)).clamp(self.s(80.0), max_card_h)
             };
-            let approx_x = gutter_w + self.s(12.0) + (hcol.min(10) as f32 * self.s(6.5));
-            let left = approx_x.min((editor_w - max_card_w - self.s(16.0)).max(gutter_w + self.s(12.0))).max(gutter_w + self.s(12.0));
+            let approx_x = popup_left_base + (hcol.min(10) as f32 * self.s(6.5));
+            let left = approx_x.min((editor_w - max_card_w - self.s(16.0)).max(popup_left_base)).max(popup_left_base);
 
             let blocks = parse_hover_blocks(text);
             enum HoverItem {
@@ -4639,6 +4678,8 @@ impl Workbench {
                 .map(|item| match item {
                     HoverItem::Divider => div().w_full().h(px(1.0)).my(px(self.s(3.0))).bg(rgba(0xffffff1a)).into_any_element(),
                     HoverItem::Header(h) => div()
+                        .w_full()
+                        .min_w_0()
                         .font_family(SharedString::from(self.config.font_family.clone()))
                         .text_size(px(self.s(11.5)))
                         .text_color(t.fg_muted)
@@ -4665,6 +4706,8 @@ impl Workbench {
                             });
                         }
                         div()
+                            .w_full()
+                            .min_w_0()
                             .font_family(SharedString::from(self.config.font_family.clone()))
                             .text_size(px(self.s(12.0)))
                             .line_height(px(self.s(17.0)))
@@ -4679,6 +4722,8 @@ impl Workbench {
                     HoverItem::Paragraph(para) => {
                         let (plain, hls) = render_inline_code_runs(&para, t.fg, rgba(0xffffff16));
                         div()
+                            .w_full()
+                            .min_w_0()
                             .font_family(SharedString::from(self.config.font_family.clone()))
                             .mt(px(self.s(2.0)))
                             .text_size(px(self.s(12.0)))
