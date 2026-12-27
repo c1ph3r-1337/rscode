@@ -4542,6 +4542,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "libc",
  "notify",
  "serde",
  "serde_json",

@@ -22,6 +22,7 @@ use crate::lsp::{
     lsp_col_to_byte,
 };
 use crate::syntax::{TokenKind, closing_brace_label, fallback_kind_for_span, sticky_headers_for, tokenize_line, tokenize_line_char_spans_opts, tokenize_line_opts, tokenize_string_fragment, tokenize_toml_line};
+use crate::terminal::PtyTerminal;
 use crate::theme::ThemePalette;
 use crate::watcher::WorkspaceWatcher;
 
@@ -160,6 +161,8 @@ pub struct Workbench {
     terminal_scroll: usize,
     terminal_lines: Arc<Mutex<Vec<String>>>,
     terminal_cwd: Option<PathBuf>,
+    pty_term: Option<PtyTerminal>,
+    pty_size: (usize, usize),
     output_lines: Arc<Mutex<Vec<String>>>,
     output_scroll: usize,
     output_focused: bool,
@@ -170,6 +173,7 @@ pub struct Workbench {
     run_gen: Arc<Mutex<u64>>,
     run_pgid: Arc<Mutex<Option<u32>>>,
     resizing_sidebar: bool,
+    resizing_bottom: bool,
     sidebar_tab: SidebarTab,
     ext_filter: ExtFilter,
     selected_ext_id: Option<String>,
@@ -266,6 +270,8 @@ impl Workbench {
             terminal_scroll: 0,
             terminal_lines: Arc::new(Mutex::new(Vec::new())),
             terminal_cwd: None,
+            pty_term: None,
+            pty_size: (12, 100),
             output_lines: Arc::new(Mutex::new(Vec::new())),
             output_scroll: 0,
             output_focused: false,
@@ -276,6 +282,7 @@ impl Workbench {
             run_gen: Arc::new(Mutex::new(0)),
             run_pgid: Arc::new(Mutex::new(None)),
             resizing_sidebar: false,
+            resizing_bottom: false,
             sidebar_tab: SidebarTab::Explorer,
             ext_filter: ExtFilter::Extensions,
             selected_ext_id: None,
@@ -315,10 +322,15 @@ impl Workbench {
             }
         }
 
-        // Adaptive fast poller: 16ms while running a command for instant output streaming, 120ms idle.
+        // Adaptive fast poller: 16ms while running a command or using the embedded terminal, 120ms idle.
         cx.spawn(async move |this, cx| {
             loop {
-                let is_busy = this.read_with(cx, |wb, _| *wb.run_running.lock().unwrap()).unwrap_or(false);
+                let is_busy = this
+                    .read_with(cx, |wb, _| {
+                        *wb.run_running.lock().unwrap()
+                            || (wb.bottom_open && wb.bottom_tab == BottomTab::Terminal && wb.pty_term.is_some())
+                    })
+                    .unwrap_or(false);
                 let delay = if is_busy { 16 } else { 120 };
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let keep_going = this.update(cx, |wb, cx| {
@@ -334,7 +346,10 @@ impl Workbench {
                             }
                         }
                     }
-                    let mut should_notify = is_busy;
+                    let mut should_notify = *wb.run_running.lock().unwrap();
+                    if wb.pty_term.as_ref().is_some_and(PtyTerminal::take_dirty) {
+                        should_notify = true;
+                    }
                     if (wb.editor.is_some()
                         || wb.bottom_open
                         || wb.overlay != OverlayMode::None
@@ -1420,6 +1435,18 @@ impl Workbench {
         }
     }
 
+    fn ensure_pty_terminal(&mut self) {
+        if self.pty_term.as_ref().is_some_and(PtyTerminal::is_alive) {
+            return;
+        }
+        let cwd = self.terminal_cwd.clone().unwrap_or_else(|| self.current_cwd());
+        let (rows, cols) = self.pty_size;
+        if let Ok(pty) = PtyTerminal::spawn(&cwd, rows, cols) {
+            self.pty_term = Some(pty);
+            self.terminal_scroll = 0;
+        }
+    }
+
     fn open_in_integrated_terminal(&mut self, path: &Path, is_dir: bool) {
         let dir = if is_dir {
             path.to_path_buf()
@@ -1434,7 +1461,16 @@ impl Workbench {
         if let Some(buf) = &mut self.editor {
             buf.find_focused = false;
         }
-        self.terminal_lines.lock().unwrap().push(format!("cd {}", abs.display()));
+        if let Some(pty) = &self.pty_term
+            && pty.is_alive()
+        {
+            pty.cd_to(&abs);
+        } else {
+            self.ensure_pty_terminal();
+            if self.pty_term.is_none() {
+                self.terminal_lines.lock().unwrap().push(format!("cd {}", abs.display()));
+            }
+        }
     }
 
     fn toggle_terminal_panel(&mut self) {
@@ -1448,6 +1484,7 @@ impl Workbench {
             if let Some(buf) = &mut self.editor {
                 buf.find_focused = false;
             }
+            self.ensure_pty_terminal();
         }
     }
 
@@ -1535,7 +1572,12 @@ impl Workbench {
             }
         }
         *running.lock().unwrap() = true;
-        lines.lock().unwrap().push(format!("› {cmd}"));
+        let header = if target_tab == BottomTab::Output {
+            format!("[{}] › {cmd}", display_short_path(&cwd))
+        } else {
+            format!("› {cmd}")
+        };
+        lines.lock().unwrap().push(header);
 
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
@@ -1649,21 +1691,37 @@ impl Workbench {
         });
     }
 
-    fn run_active_rust(&mut self) {
-        let Some(buf) = &mut self.editor else { return };
-        if buf.dirty {
-            let _ = buf.save();
+    fn active_cargo_dir(&self) -> Option<PathBuf> {
+        if let Some(path) = self.editor.as_ref().and_then(|b| b.path.as_ref()) {
+            let abs = absolute_path(path);
+            if let Some(dir) = find_cargo_package_root(&abs).or_else(|| find_cargo_root(&abs)) {
+                return Some(dir);
+            }
         }
-        let Some(path) = buf.path.clone() else {
+        self.workspace.clone()
+    }
+
+    fn run_active_rust(&mut self) {
+        let Some(buf) = &mut self.editor else {
+            self.status_toast = Some("Open a Rust file before running".into());
+            return;
+        };
+        if buf.dirty
+            && let Err(err) = buf.save()
+        {
+            self.status_toast = Some(format!("Save failed: {err}"));
+            return;
+        }
+        let Some(raw_path) = buf.path.clone() else {
             self.status_toast = Some("Save file before running".into());
             return;
         };
-        let has_main = buf.lines.iter().any(|l| {
-            let t = l.trim_start();
-            !t.starts_with("//") && t.contains("fn main")
-        });
-        let (cmd, cwd) = run_command_for_rust_file(&path, has_main);
-        self.run_in_panel_cwd(cmd, BottomTab::Output, cwd);
+        let path = absolute_path(&raw_path);
+        let has_main = !buf.main_lines.is_empty();
+        match run_command_for_file(&path, has_main) {
+            Ok((cmd, cwd)) => self.run_in_panel_cwd(cmd, BottomTab::Output, Some(cwd)),
+            Err(msg) => self.status_toast = Some(msg),
+        }
     }
 
     fn notify_lsp_change(&mut self) {
@@ -1991,8 +2049,56 @@ impl Workbench {
             return;
         }
 
-        // 3b. Integrated terminal input — full line editing, history & NEVER leaks into editor!
+        // 3b. Integrated terminal input — live PTY (`zsh`) on Unix, line fallback on Windows.
         if self.bottom_open && self.bottom_tab == BottomTab::Terminal && self.terminal_focused {
+            if let Some(pty) = &self.pty_term {
+                if !pty.is_alive() {
+                    if key == "enter" {
+                        self.pty_term = None;
+                        self.ensure_pty_terminal();
+                        cx.notify();
+                    }
+                    return;
+                }
+                self.terminal_scroll = 0;
+                if ctrl && shift && key.eq_ignore_ascii_case("l") {
+                    pty.clear();
+                    cx.notify();
+                    return;
+                }
+                if key == "escape" && !ctrl && !shift {
+                    pty.write_bytes(b"\x1b");
+                } else if ctrl && key == "backspace" {
+                    pty.write_bytes(b"\x17");
+                } else if ctrl && key.eq_ignore_ascii_case("l") {
+                    pty.clear();
+                } else if ctrl && key.len() == 1 {
+                    let b = key.as_bytes()[0].to_ascii_lowercase();
+                    if b.is_ascii_lowercase() {
+                        pty.write_bytes(&[b - b'a' + 1]);
+                    }
+                } else {
+                    match key {
+                        "enter" => pty.write_bytes(b"\r"),
+                        "backspace" => pty.write_bytes(b"\x7f"),
+                        "tab" if shift => pty.write_bytes(b"\x1b[Z"),
+                        "tab" => pty.write_bytes(b"\t"),
+                        "up" => pty.write_bytes(b"\x1b[A"),
+                        "down" => pty.write_bytes(b"\x1b[B"),
+                        "right" => pty.write_bytes(b"\x1b[C"),
+                        "left" => pty.write_bytes(b"\x1b[D"),
+                        "home" => pty.write_bytes(b"\x1b[H"),
+                        "end" => pty.write_bytes(b"\x1b[F"),
+                        "delete" => pty.write_bytes(b"\x1b[3~"),
+                        "pageup" => pty.write_bytes(b"\x1b[5~"),
+                        "pagedown" => pty.write_bytes(b"\x1b[6~"),
+                        _ if !ctrl && let Some(ch) = &ks.key_char => pty.write_bytes(ch.as_bytes()),
+                        _ => {}
+                    }
+                }
+                cx.notify();
+                return;
+            }
             let prev_boundary = |s: &str, idx: usize| -> usize {
                 let mut i = idx.saturating_sub(1);
                 while i > 0 && !s.is_char_boundary(i) {
@@ -2599,8 +2705,14 @@ impl Workbench {
             "terminal" => self.toggle_terminal_panel(),
             "terminal_external" => self.open_external_kitty(),
             "run_rust" => self.run_active_rust(),
-            "cargo_check" => self.run_in_panel("cargo check".into(), BottomTab::Output),
-            "cargo_test" => self.run_in_panel("cargo test".into(), BottomTab::Output),
+            "cargo_check" => {
+                let cwd = self.active_cargo_dir();
+                self.run_in_panel_cwd("cargo check".into(), BottomTab::Output, cwd);
+            }
+            "cargo_test" => {
+                let cwd = self.active_cargo_dir();
+                self.run_in_panel_cwd("cargo test".into(), BottomTab::Output, cwd);
+            }
             "find" => {
                 if let Some(buf) = &mut self.editor {
                     buf.open_find();
@@ -3916,7 +4028,7 @@ impl Workbench {
                             }
                             return;
                         }
-                        if wb.overlay != OverlayMode::None || wb.resizing_sidebar || wb.context_menu.is_some() || wb.editor_ctx_menu.is_some() || wb.hover_card_hovered {
+                        if wb.overlay != OverlayMode::None || wb.resizing_sidebar || wb.resizing_bottom || wb.context_menu.is_some() || wb.editor_ctx_menu.is_some() || wb.hover_card_hovered {
                             return;
                         }
                         let Some((path, src_col, bounds)) = wb.editor.as_ref().and_then(|b| {
@@ -6104,16 +6216,46 @@ impl Workbench {
             )
     }
 
+    fn bottom_vis_rows(&self, show_output_input: bool) -> usize {
+        let row_h = self.s(20.0);
+        let handle_h = self.s(6.0);
+        let header_h = self.s(32.0);
+        let pad_v = self.s(12.0);
+        let body_h = (self.s(self.config.bottom_height) - handle_h - header_h - pad_v).max(row_h * 3.0);
+        let rows = (body_h / row_h).floor().max(3.0) as usize;
+        if show_output_input { rows.saturating_sub(1).max(2) } else { rows }
+    }
+
+    fn sync_pty_size(&mut self, window: &Window) {
+        if !(self.bottom_open && self.bottom_tab == BottomTab::Terminal && self.pty_term.is_some()) {
+            return;
+        }
+        let vp_w = f32::from(window.viewport_size().width);
+        let side_w = if self.config.sidebar_visible { self.config.sidebar_width + 6.0 } else { 0.0 };
+        let usable_w = (vp_w - side_w - self.s(32.0)).max(160.0);
+        let cols = (usable_w / self.s(7.2)).floor().clamp(30.0, 220.0) as usize;
+        let rows = self.bottom_vis_rows(false);
+        if self.pty_size != (rows, cols) {
+            self.pty_size = (rows, cols);
+            if let Some(pty) = &self.pty_term {
+                pty.resize(rows, cols);
+            }
+        }
+    }
+
     fn render_bottom_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = &self.theme;
         let tab = self.bottom_tab;
         let running = *self.run_running.lock().unwrap();
         let show_output_input = tab == BottomTab::Output && running;
-        let vis_rows: usize = match tab {
-            BottomTab::Output if show_output_input => 7,
-            BottomTab::Output => 8,
-            BottomTab::Terminal => 7,
-            BottomTab::Problems | BottomTab::References | BottomTab::LspLog => 8,
+        let is_term = tab == BottomTab::Terminal;
+        let pty_active = is_term && self.pty_term.is_some();
+        let panel_h = self.s(self.config.bottom_height);
+        let vis_rows = self.bottom_vis_rows(show_output_input);
+        let pty_snap = if pty_active {
+            self.pty_term.as_ref().map(|p| p.snapshot(self.terminal_scroll))
+        } else {
+            None
         };
         let (total_errs, total_warns) = self.diagnostic_counts();
         let problems_label = if total_errs + total_warns > 0 {
@@ -6130,6 +6272,10 @@ impl Workbench {
                 let end = total.saturating_sub(off);
                 let start = end.saturating_sub(vis_rows);
                 (total, off, guard[start..end].to_vec())
+            }
+            BottomTab::Terminal if pty_snap.is_some() => {
+                let snap = pty_snap.as_ref().unwrap();
+                (snap.max_scroll + vis_rows, self.terminal_scroll.min(snap.max_scroll), Vec::new())
             }
             BottomTab::Terminal => {
                 let guard = self.terminal_lines.lock().unwrap();
@@ -6170,6 +6316,11 @@ impl Workbench {
         };
         let max_scroll = total_lines.saturating_sub(vis_rows);
         let row_h = self.s(20.0);
+        let term_label = match &pty_snap {
+            Some(s) if s.alive => format!("Terminal · {}", s.shell_name),
+            Some(s) => format!("Terminal · {} (exited)", s.shell_name),
+            None => "Terminal".to_owned(),
+        };
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
@@ -6185,7 +6336,7 @@ impl Workbench {
         div()
             .id("bottom-panel")
             .w_full()
-            .h(px(self.s(220.0)))
+            .h(px(panel_h))
             .flex_none()
             .bg(t.panel_bg)
             .flex()
@@ -6209,6 +6360,24 @@ impl Workbench {
                         cx.notify();
                     }
                 }),
+            )
+            .child(
+                div()
+                    .id("bottom-resize-handle")
+                    .w_full()
+                    .h(px(self.s(6.0)))
+                    .flex_none()
+                    .cursor_row_resize()
+                    .bg(if self.resizing_bottom { t.accent_dim } else { rgba(0x00000000) })
+                    .hover(|d| d.bg(t.accent_dim))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|wb, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            wb.resizing_bottom = true;
+                            cx.notify();
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -6258,15 +6427,27 @@ impl Workbench {
                                 wb.output_focused = false;
                                 cx.notify();
                             })))
-                            .child(tab_btn("tab-terminal", "Terminal", tab == BottomTab::Terminal).on_click(cx.listener(|wb, _, _, cx| {
-                                wb.bottom_tab = BottomTab::Terminal;
-                                wb.terminal_focused = true;
-                                wb.output_focused = false;
-                                if let Some(b) = &mut wb.editor {
-                                    b.find_focused = false;
-                                }
-                                cx.notify();
-                            })))
+                            .child(
+                                div()
+                                    .id("tab-terminal")
+                                    .cursor_pointer()
+                                    .pb(px(self.s(3.0)))
+                                    .border_b_1()
+                                    .border_color(if tab == BottomTab::Terminal { t.accent } else { rgba(0x00000000) })
+                                    .text_size(px(self.s(11.5)))
+                                    .text_color(if tab == BottomTab::Terminal { t.fg } else { t.fg_muted })
+                                    .child(term_label)
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.bottom_tab = BottomTab::Terminal;
+                                        wb.terminal_focused = true;
+                                        wb.output_focused = false;
+                                        if let Some(b) = &mut wb.editor {
+                                            b.find_focused = false;
+                                        }
+                                        wb.ensure_pty_terminal();
+                                        cx.notify();
+                                    })),
+                            )
                             .when(scroll_off > 0, |el| {
                                 el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(format!("↑ {scroll_off}")))
                             }),
@@ -6276,6 +6457,26 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap(px(self.s(4.0)))
+                            .when(is_term, |el| {
+                                el.child(
+                                    div()
+                                        .id("bottom-open-kitty")
+                                        .cursor_pointer()
+                                        .px(px(self.s(6.0)))
+                                        .h(px(self.s(20.0)))
+                                        .rounded(px(self.s(5.0)))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(self.s(10.5)))
+                                        .text_color(t.fg_muted)
+                                        .hover(|d| d.bg(t.list_hover).text_color(t.fg))
+                                        .child("↗ kitty")
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.open_external_kitty();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("bottom-run")
@@ -6323,7 +6524,7 @@ impl Workbench {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .justify_end()
+                    .justify_start()
                     .font_family(SharedString::from(self.config.font_family.clone()))
                     .text_size(px(self.s(12.0)))
                     .on_scroll_wheel(cx.listener(move |wb, ev: &ScrollWheelEvent, _, cx| {
@@ -6447,7 +6648,85 @@ impl Workbench {
                                 }),
                         )
                     })
-                    .when(tab == BottomTab::Terminal, |el| {
+                    .when_some(pty_snap, |el, snap| {
+                        let blink = self.terminal_focused && self.cursor_blink_on;
+                        let show_cursor = snap.cursor;
+                        let default_fg = t.fg;
+                        let accent = t.accent;
+                        let muted = t.fg_muted;
+                        let panel_bg = t.panel_bg;
+                        let caret_w = self.s(7.0);
+                        let caret_h = self.s(14.0);
+                        let cursor_bg: Rgba = rgba(0xf48430aa);
+                        el.children(snap.rows.into_iter().enumerate().map(move |(r_idx, spans)| {
+                            let cur_col = show_cursor.and_then(|(cr, cc)| if cr == r_idx { Some(cc) } else { None });
+                            let mut row = div()
+                                .flex_none()
+                                .h(px(row_h))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap();
+                            if let Some(cc) = cur_col {
+                                // Split spans at exact cursor column so caret lands right on `zsh` cursor!
+                                let mut col = 0usize;
+                                let mut placed = false;
+                                for sp in spans {
+                                    let fg = sp.fg.map(rgb_hex).unwrap_or(if sp.dim { muted } else { default_fg });
+                                    let char_len = sp.text.chars().count();
+                                    if !placed && cc >= col && cc < col + char_len {
+                                        let split_c = cc - col;
+                                        let mut chars = sp.text.chars();
+                                        let before: String = chars.by_ref().take(split_c).collect();
+                                        let at_ch = chars.next().unwrap_or(' ');
+                                        let after: String = chars.collect();
+                                        if !before.is_empty() {
+                                            row = row.child(div().flex_none().text_color(fg).child(before));
+                                        }
+                                        let caret_el = if blink {
+                                            div().flex_none().bg(cursor_bg).text_color(panel_bg).child(at_ch.to_string())
+                                        } else {
+                                            div().flex_none().text_color(fg).child(at_ch.to_string())
+                                        };
+                                        row = row.child(caret_el);
+                                        if !after.is_empty() {
+                                            row = row.child(div().flex_none().text_color(fg).child(after));
+                                        }
+                                        placed = true;
+                                    } else {
+                                        row = row.child(div().flex_none().text_color(fg).child(sp.text));
+                                    }
+                                    col += char_len;
+                                }
+                                if !placed {
+                                    if cc > col {
+                                        row = row.child(div().flex_none().child(" ".repeat(cc - col)));
+                                    }
+                                    if blink {
+                                        row = row.child(div().flex_none().w(px(caret_w)).h(px(caret_h)).bg(accent));
+                                    }
+                                }
+                            } else if spans.is_empty() {
+                                row = row.child(div().child(" "));
+                            } else {
+                                for sp in spans {
+                                    let fg = sp.fg.map(rgb_hex).unwrap_or(if sp.dim { muted } else { default_fg });
+                                    row = row.child(div().flex_none().text_color(fg).child(sp.text));
+                                }
+                            }
+                            row
+                        }))
+                        .when(!snap.alive, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .h(px(row_h))
+                                    .text_color(muted)
+                                    .child("Shell exited — press Enter to restart"),
+                            )
+                        })
+                    })
+                    .when(tab == BottomTab::Terminal && self.pty_term.is_none(), |el| {
                         let cur = self.terminal_cursor.min(self.terminal_input.len());
                         let cur = if self.terminal_input.is_char_boundary(cur) { cur } else { self.terminal_input.len() };
                         let (before, after) = self.terminal_input.split_at(cur);
@@ -7317,40 +7596,167 @@ fn sh_quote(s: &str) -> String {
     }
 }
 
-fn run_command_for_rust_file(path: &Path, has_fn_main: bool) -> (String, Option<PathBuf>) {
+fn display_short_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let home = crate::platform::home_dir();
+    let hs = home.to_string_lossy();
+    if !hs.is_empty() && s.starts_with(hs.as_ref()) {
+        format!("~{}", &s[hs.len()..])
+    } else {
+        s.into_owned()
+    }
+}
+
+fn rgb_hex(c: u32) -> Rgba {
+    rgba((c << 8) | 0xff)
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if let Ok(abs) = std::fs::canonicalize(path) {
+        return abs;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn parse_cargo_bin_for_path(cargo_root: &Path, rel_norm: &str) -> Option<String> {
+    let text = std::fs::read_to_string(cargo_root.join("Cargo.toml")).ok()?;
+    let mut in_bin = false;
+    let mut name: Option<String> = None;
+    let mut bin_path: Option<String> = None;
+    let flush = |n: &mut Option<String>, p: &mut Option<String>| -> Option<String> {
+        let matched = p.as_deref().map(|v| v.trim_start_matches("./").replace('\\', "/")) == Some(rel_norm.to_owned());
+        let out = if matched { n.clone() } else { None };
+        *n = None;
+        *p = None;
+        out
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[bin]]" {
+            if let Some(hit) = flush(&mut name, &mut bin_path) {
+                return Some(hit);
+            }
+            in_bin = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_bin && let Some(hit) = flush(&mut name, &mut bin_path) {
+                return Some(hit);
+            }
+            in_bin = false;
+            continue;
+        }
+        if !in_bin {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+            match k.trim() {
+                "name" => name = Some(val),
+                "path" => bin_path = Some(val),
+                _ => {}
+            }
+        }
+    }
+    if in_bin {
+        flush(&mut name, &mut bin_path)
+    } else {
+        None
+    }
+}
+
+fn manifest_has_package(manifest: &Path) -> bool {
+    std::fs::read_to_string(manifest).is_ok_and(|t| t.lines().any(|l| l.trim() == "[package]"))
+}
+
+fn find_cargo_package_root(file: &Path) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        let manifest = d.join("Cargo.toml");
+        if manifest.is_file() && manifest_has_package(&manifest) {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn run_command_for_file(path: &Path, has_fn_main: bool) -> Result<(String, PathBuf), String> {
+    let abs = absolute_path(path);
+    let file_name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_rs = abs.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+    let parent_dir = || {
+        abs.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
     let rustc_cmd = || {
-        let p = sh_quote(&path.to_string_lossy());
+        let p = sh_quote(&abs.to_string_lossy());
         let bin = crate::platform::temp_run_bin();
         let b = sh_quote(&bin.to_string_lossy());
-        (format!("rustc {p} -o {b} && {b}"), path.parent().map(Path::to_path_buf))
+        Ok((format!("rustc {p} -o {b} && {b}"), parent_dir()))
     };
-    let Some(cargo_root) = find_cargo_root(path) else {
+
+    if file_name.eq_ignore_ascii_case("Cargo.toml") {
+        let dir = parent_dir();
+        if manifest_has_package(&abs) {
+            return Ok(("cargo run".to_owned(), dir));
+        }
+        return Err("Virtual workspace Cargo.toml — open a crate's main.rs to run".into());
+    }
+    if !is_rs {
+        return Err("Open a Rust file or Cargo.toml to run".into());
+    }
+
+    let Some(cargo_root) = find_cargo_package_root(&abs) else {
         return rustc_cmd();
     };
-    let Ok(rel) = path.strip_prefix(&cargo_root) else {
+    let Ok(rel) = abs.strip_prefix(&cargo_root) else {
         return rustc_cmd();
     };
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     if rel_str == "src/main.rs" {
-        return ("cargo run".to_owned(), Some(cargo_root));
+        return Ok(("cargo run".to_owned(), cargo_root));
+    }
+    if let Some(bin_name) = parse_cargo_bin_for_path(&cargo_root, &rel_str) {
+        return Ok((format!("cargo run --bin {}", sh_quote(&bin_name)), cargo_root));
     }
     if let Some(rest) = rel_str.strip_prefix("src/bin/")
         && let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
         && !name.contains('/')
     {
-        return (format!("cargo run --bin {}", sh_quote(name)), Some(cargo_root));
+        return Ok((format!("cargo run --bin {}", sh_quote(name)), cargo_root));
     }
     if let Some(rest) = rel_str.strip_prefix("examples/")
         && let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
         && !name.contains('/')
     {
-        return (format!("cargo run --example {}", sh_quote(name)), Some(cargo_root));
+        return Ok((format!("cargo run --example {}", sh_quote(name)), cargo_root));
     }
-    // Non-`src/main.rs` file containing `fn main` inside a Cargo folder: run THIS file directly!
+    if let Some(rest) = rel_str.strip_prefix("tests/")
+        && let Some(name) = rest.strip_suffix("/main.rs").or_else(|| rest.strip_suffix(".rs"))
+        && !name.contains('/')
+    {
+        return Ok((format!("cargo test --test {}", sh_quote(name)), cargo_root));
+    }
+    // Scratch file with its own `fn main` inside a Cargo folder: compile and run THIS file directly.
     if has_fn_main {
         return rustc_cmd();
     }
-    ("cargo run".to_owned(), Some(cargo_root))
+    if cargo_root.join("src/main.rs").is_file() {
+        Ok(("cargo run".to_owned(), cargo_root))
+    } else if cargo_root.join("src/lib.rs").is_file() {
+        Ok(("cargo test --lib".to_owned(), cargo_root))
+    } else {
+        Ok(("cargo run".to_owned(), cargo_root))
+    }
 }
 
 fn find_cargo_workspace_root(file: &Path) -> Option<PathBuf> {
@@ -8013,6 +8419,7 @@ fn render_inline_code_runs(text: &str, fg: Rgba, code_bg: Rgba) -> (String, Vec<
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pty_size(window);
         let t = &self.theme;
         let show_sidebar = self.config.sidebar_visible && (self.workspace.is_some() || self.editor.is_some());
         let main_area = if let Some(ext_id) = self.selected_ext_id.clone() {
@@ -8077,15 +8484,26 @@ impl Render for Workbench {
                 }),
             )
             .on_mouse_move(cx.listener(|wb, ev: &MouseMoveEvent, window, cx| {
-                if !wb.resizing_sidebar {
-                    return;
-                }
-                let vp_w = f32::from(window.viewport_size().width);
-                let px_x = f32::from(ev.position.x);
-                let raw_w = if wb.config.sidebar_right { vp_w - px_x } else { px_x };
+                let mut changed = false;
                 let scale = wb.config.zoom_scale();
-                wb.config.sidebar_width = (raw_w / scale).clamp(160.0, 560.0);
-                cx.notify();
+                if wb.resizing_sidebar {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let px_x = f32::from(ev.position.x);
+                    let raw_w = if wb.config.sidebar_right { vp_w - px_x } else { px_x };
+                    wb.config.sidebar_width = (raw_w / scale).clamp(160.0, 560.0);
+                    changed = true;
+                }
+                if wb.resizing_bottom {
+                    let vp_h = f32::from(window.viewport_size().height);
+                    let status_h = if wb.config.status_bar_visible { wb.s(22.0) } else { 0.0 };
+                    let raw_h = vp_h - status_h - f32::from(ev.position.y);
+                    let max_h = (vp_h / scale - 140.0).max(180.0);
+                    wb.config.bottom_height = (raw_h / scale).clamp(120.0, max_h);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -8093,6 +8511,11 @@ impl Render for Workbench {
                     let mut changed = false;
                     if wb.resizing_sidebar {
                         wb.resizing_sidebar = false;
+                        wb.config.save();
+                        changed = true;
+                    }
+                    if wb.resizing_bottom {
+                        wb.resizing_bottom = false;
                         wb.config.save();
                         changed = true;
                     }
@@ -8152,5 +8575,70 @@ impl Render for Workbench {
                         .child(msg),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rscode_run_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn run_command_targets_exact_opened_file_and_cargo_dir() {
+        let root = mk_tmp("cargo");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/custom_tool.rs\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src/bin")).unwrap();
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        let main_rs = root.join("src/main.rs");
+        let custom_bin = root.join("src/custom_tool.rs");
+        let extra_bin = root.join("src/bin/helper.rs");
+        let example_rs = root.join("examples/ex1.rs");
+        let test_rs = root.join("tests/it.rs");
+        let scratch_rs = root.join("src/scratch.rs");
+        for f in [&main_rs, &custom_bin, &extra_bin, &example_rs, &test_rs, &scratch_rs] {
+            std::fs::write(f, "fn main() {}\n").unwrap();
+        }
+        let canon = std::fs::canonicalize(&root).unwrap();
+
+        assert_eq!(run_command_for_file(&main_rs, true).unwrap(), ("cargo run".into(), canon.clone()));
+        assert_eq!(run_command_for_file(&root.join("Cargo.toml"), false).unwrap(), ("cargo run".into(), canon.clone()));
+        assert_eq!(run_command_for_file(&custom_bin, true).unwrap(), (format!("cargo run --bin {}", sh_quote("tool")), canon.clone()));
+        assert_eq!(run_command_for_file(&extra_bin, true).unwrap(), (format!("cargo run --bin {}", sh_quote("helper")), canon.clone()));
+        assert_eq!(run_command_for_file(&example_rs, true).unwrap(), (format!("cargo run --example {}", sh_quote("ex1")), canon.clone()));
+        assert_eq!(run_command_for_file(&test_rs, false).unwrap(), (format!("cargo test --test {}", sh_quote("it")), canon.clone()));
+
+        let (scratch_cmd, scratch_cwd) = run_command_for_file(&scratch_rs, true).unwrap();
+        assert!(scratch_cmd.starts_with("rustc "));
+        assert_eq!(scratch_cwd, canon.join("src"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_command_handles_nested_crates_inside_virtual_workspace() {
+        let ws = mk_tmp("ws");
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+        let app = ws.join("app");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+        let main_rs = app.join("src/main.rs");
+        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+        let canon_app = std::fs::canonicalize(&app).unwrap();
+
+        assert_eq!(run_command_for_file(&main_rs, true).unwrap(), ("cargo run".into(), canon_app));
+        assert!(run_command_for_file(&ws.join("Cargo.toml"), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

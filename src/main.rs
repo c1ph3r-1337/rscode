@@ -6,6 +6,7 @@ mod lsp;
 mod platform;
 mod security;
 mod syntax;
+mod terminal;
 mod theme;
 mod watcher;
 mod workbench;
