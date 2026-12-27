@@ -58,6 +58,10 @@ struct LspReaderCtx {
     legend: Arc<Mutex<Vec<Arc<str>>>>,
     mod_legend: Arc<Mutex<Vec<String>>>,
     encoding: Arc<Mutex<PositionEncoding>>,
+    progress_tokens: Arc<Mutex<HashSet<String>>>,
+    fetch_failed: Arc<AtomicBool>,
+    /// True once `cargo metadata` actually reports a non-zero exit in the current fetch cycle.
+    fetch_cycle_error: Arc<AtomicBool>,
 }
 
 pub struct LspClient {
@@ -143,6 +147,9 @@ impl LspClient {
             legend: token_legend,
             mod_legend: token_mod_legend,
             encoding: encoding.clone(),
+            progress_tokens: Arc::new(Mutex::new(HashSet::new())),
+            fetch_failed: Arc::new(AtomicBool::new(false)),
+            fetch_cycle_error: Arc::new(AtomicBool::new(false)),
         };
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -695,14 +702,49 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
                 let _ = ctx.tx.send(LspEvent::Diagnostics { uri: uri.to_owned(), items });
             }
             "$/progress" => {
+                let token = msg["params"]["token"].as_str().unwrap_or("").to_owned();
                 let val = &msg["params"]["value"];
+                let is_fetching = token == "rustAnalyzer/Fetching";
                 match val["kind"].as_str() {
-                    Some("begin") | Some("report") => {
+                    Some("begin") => {
+                        if !token.is_empty() {
+                            lock_unpoison(&ctx.progress_tokens).insert(token);
+                        }
+                        if is_fetching {
+                            ctx.fetch_cycle_error.store(false, Ordering::Release);
+                        }
                         let title = val["title"].as_str().or_else(|| val["message"].as_str()).unwrap_or("Indexing…");
                         let _ = ctx.tx.send(LspEvent::Status(LspStatus::Indexing(title.chars().take(28).collect())));
                     }
+                    Some("report") => {
+                        if !token.is_empty() {
+                            lock_unpoison(&ctx.progress_tokens).insert(token);
+                        }
+                        let msg_str = val["message"].as_str().or_else(|| val["title"].as_str()).unwrap_or("");
+                        if is_fetching && msg_str.contains("cargo metadata: failed") {
+                            ctx.fetch_cycle_error.store(true, Ordering::Release);
+                            ctx.fetch_failed.store(true, Ordering::Release);
+                            let _ = ctx.tx.send(LspEvent::Log(format!("workspace error: {msg_str}")));
+                        }
+                        if !msg_str.is_empty() {
+                            let _ = ctx.tx.send(LspEvent::Status(LspStatus::Indexing(msg_str.chars().take(28).collect())));
+                        }
+                    }
                     Some("end") => {
-                        let _ = ctx.tx.send(LspEvent::Status(LspStatus::Ready));
+                        if !token.is_empty() {
+                            lock_unpoison(&ctx.progress_tokens).remove(&token);
+                        }
+                        if is_fetching && !ctx.fetch_cycle_error.load(Ordering::Acquire) {
+                            ctx.fetch_failed.store(false, Ordering::Release);
+                        }
+                        let still_busy = !lock_unpoison(&ctx.progress_tokens).is_empty();
+                        if !still_busy {
+                            if ctx.fetch_failed.load(Ordering::Acquire) {
+                                let _ = ctx.tx.send(LspEvent::Status(LspStatus::Error("cargo metadata failed".into())));
+                            } else {
+                                let _ = ctx.tx.send(LspEvent::Status(LspStatus::Ready));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -737,7 +779,9 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
                         let _ = write_lsp_message(&mut *w, &reply);
                     }
                 }
-                if method == "workspace/inlayHint/refresh" || method == "workspace/semanticTokens/refresh" {
+                if (method == "workspace/inlayHint/refresh" || method == "workspace/semanticTokens/refresh")
+                    && !ctx.fetch_failed.load(Ordering::Acquire)
+                {
                     let _ = ctx.tx.send(LspEvent::RefreshHints);
                 }
             }
@@ -755,7 +799,9 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
     if let Some(err) = msg.get("error") {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
         if code == -32801 && matches!(kind, PendingKind::InlayHints { .. } | PendingKind::SemanticTokens { .. }) {
-            let _ = ctx.tx.send(LspEvent::RefreshHints);
+            if !ctx.fetch_failed.load(Ordering::Acquire) {
+                let _ = ctx.tx.send(LspEvent::RefreshHints);
+            }
         } else {
             let m = err.get("message").and_then(Value::as_str).unwrap_or("LSP error");
             let _ = ctx.tx.send(LspEvent::Log(format!("error {code}: {m}")));
@@ -792,7 +838,6 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
                 }
             }
             let _ = ctx.tx.send(LspEvent::Status(LspStatus::Ready));
-            let _ = ctx.tx.send(LspEvent::RefreshHints);
         }
         PendingKind::Shutdown => {}
         PendingKind::SemanticTokens { version, request_gen } => {
@@ -1126,5 +1171,118 @@ mod tests {
         assert_eq!(acts[1].edits.len(), 1);
         assert_eq!(acts[1].edits[0].uri, "file:///b.rs");
         assert_eq!(acts[2].command.as_deref(), Some("rust-analyzer.applySourceChange"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn progress_tokens_wait_for_all_and_surface_metadata_failure() {
+        let (tx, rx) = mpsc::channel();
+        let (dummy_in, _dummy_out) = std::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map(|mut c| (c.stdin.take().unwrap(), c))
+            .unwrap();
+        let ctx = LspReaderCtx {
+            tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            stdin: Arc::new(Mutex::new(dummy_in)),
+            init_flag: Arc::new(Mutex::new(true)),
+            shutdown_done: Arc::new(Mutex::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            pending_after_init: Arc::new(Mutex::new(Vec::new())),
+            legend: Arc::new(Mutex::new(Vec::new())),
+            mod_legend: Arc::new(Mutex::new(Vec::new())),
+            encoding: Arc::new(Mutex::new(PositionEncoding::Utf8)),
+            progress_tokens: Arc::new(Mutex::new(HashSet::new())),
+            fetch_failed: Arc::new(AtomicBool::new(false)),
+            fetch_cycle_error: Arc::new(AtomicBool::new(false)),
+        };
+        let mut child = _dummy_out;
+
+        // Two concurrent tokens: ending the first MUST NOT emit Ready while the second is active.
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "begin", "title": "Fetching"}}}), &ctx);
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Roots Scanned", "value": {"kind": "begin", "title": "Roots Scanned"}}}), &ctx);
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "end"}}}), &ctx);
+        let events1: Vec<_> = rx.try_iter().collect();
+        assert!(!events1.iter().any(|e| matches!(e, LspEvent::Status(LspStatus::Ready))));
+
+        // Ending the second emits Ready now that all tokens are finished.
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Roots Scanned", "value": {"kind": "end"}}}), &ctx);
+        let events2: Vec<_> = rx.try_iter().collect();
+        assert!(events2.iter().any(|e| matches!(e, LspEvent::Status(LspStatus::Ready))));
+
+        // A `cargo metadata: failed` cycle must surface Error (not Ready) and suppress refresh loops.
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "begin", "title": "Fetching"}}}), &ctx);
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "report", "message": "cargo metadata: failed exit status: 101"}}}), &ctx);
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "end"}}}), &ctx);
+        handle_message(json!({"id": 7, "method": "workspace/inlayHint/refresh", "params": null}), &ctx);
+        let events3: Vec<_> = rx.try_iter().collect();
+        assert!(events3.iter().any(|e| matches!(e, LspEvent::Status(LspStatus::Error(_)))));
+        assert!(!events3.iter().any(|e| matches!(e, LspEvent::Status(LspStatus::Ready))));
+        assert!(!events3.iter().any(|e| matches!(e, LspEvent::RefreshHints)));
+
+        // A clean subsequent Fetching cycle recovers cleanly to Ready.
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "begin", "title": "Fetching"}}}), &ctx);
+        handle_message(json!({"method": "$/progress", "params": {"token": "rustAnalyzer/Fetching", "value": {"kind": "end"}}}), &ctx);
+        let events4: Vec<_> = rx.try_iter().collect();
+        assert!(events4.iter().any(|e| matches!(e, LspEvent::Status(LspStatus::Ready))));
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn real_rust_analyzer_returns_inlay_hints_through_lsp_client() {
+        let Some(_ra) = find_rust_analyzer() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("rscode_ra_it_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"it_hints\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let main_rs = tmp.join("src/main.rs");
+        let code = "fn main() {\n    let x = 42;\n    let s = \"hi\";\n    println!(\"{x} {s}\");\n}\n";
+        std::fs::write(&main_rs, code).unwrap();
+
+        let client = LspClient::start(&tmp).expect("rust-analyzer should start");
+        client.did_open(&main_rs, code);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut got_hints = Vec::new();
+        let mut sent_req = false;
+        while Instant::now() < deadline {
+            for ev in client.poll_events() {
+                match ev {
+                    LspEvent::Status(LspStatus::Ready) | LspEvent::RefreshHints => {
+                        sent_req = true;
+                        client.request_inlay_hints(&main_rs, code);
+                    }
+                    LspEvent::InlayHints { items, .. } if !items.is_empty() => {
+                        got_hints = items;
+                    }
+                    _ => {}
+                }
+            }
+            if !got_hints.is_empty() {
+                break;
+            }
+            if client.is_ready() && !sent_req {
+                sent_req = true;
+                client.request_inlay_hints(&main_rs, code);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            got_hints.iter().any(|h| h.label.contains("i32")) && got_hints.iter().any(|h| h.label.contains("&str")),
+            "expected i32 and &str inlay hints from rust-analyzer, got: {got_hints:?}"
+        );
     }
 }

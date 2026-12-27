@@ -851,18 +851,25 @@ impl Workbench {
                         } else {
                             self.taplo_status = st.clone();
                         }
-                        if is_err && is_ra && !client.is_alive() {
-                            self.push_lsp_log(server, format!("server stopped ({}) — will attempt restart", self.lsp_status.label()));
-                            let root = client.root.clone();
-                            let can_restart = self
-                                .lsp_last_restart
-                                .as_ref()
-                                .is_none_or(|(prev, at)| prev != &root || at.elapsed() >= Duration::from_secs(10));
-                            if self.lsp.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                                self.lsp = None;
-                            }
-                            if can_restart {
-                                restart_ra_root = Some(root);
+                        if is_err && is_ra {
+                            if !client.is_alive() {
+                                self.push_lsp_log(server, format!("server stopped ({}) — will attempt restart", self.lsp_status.label()));
+                                let root = client.root.clone();
+                                let can_restart = self
+                                    .lsp_last_restart
+                                    .as_ref()
+                                    .is_none_or(|(prev, at)| prev != &root || at.elapsed() >= Duration::from_secs(10));
+                                if self.lsp.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                                    self.lsp = None;
+                                }
+                                if can_restart {
+                                    restart_ra_root = Some(root);
+                                }
+                            } else {
+                                let msg = format!("rust-analyzer: {} (check LSP Log)", self.lsp_status.label());
+                                if self.status_toast.as_deref() != Some(msg.as_str()) {
+                                    self.status_toast = Some(msg);
+                                }
                             }
                         }
                         if is_ready
@@ -905,7 +912,23 @@ impl Workbench {
                             && request_gen >= client.latest_gen_for(&uri, "inlay")
                             && (!items.is_empty() || self.lsp_status == LspStatus::Ready || buf.inlay_hints.is_empty())
                         {
-                            buf.inlay_hints = items;
+                            // Convert LSP column offsets (UTF-16 or UTF-8) into byte offsets safely.
+                            let enc = client.position_encoding();
+                            let converted: Vec<crate::lsp::InlayHint> = items
+                                .into_iter()
+                                .map(|mut h| {
+                                    if let Some(line) = buf.lines.get(h.line) {
+                                        h.col = lsp_col_to_byte(line, h.col, enc);
+                                    }
+                                    if let Some((el, ec, _)) = &mut h.text_edit
+                                        && let Some(line) = buf.lines.get(*el)
+                                    {
+                                        *ec = lsp_col_to_byte(line, *ec, enc);
+                                    }
+                                    h
+                                })
+                                .collect();
+                            buf.inlay_hints = converted;
                         }
                     }
                     LspEvent::SemanticTokens { uri, version, request_gen, items } => {
@@ -2899,6 +2922,14 @@ impl Workbench {
             "toggle_inlay_hints" => {
                 self.config.inlay_hints = !self.config.inlay_hints;
                 self.config.save();
+                if self.config.inlay_hints
+                    && let (Some(client), Some(buf)) = (&self.lsp, &self.editor)
+                    && let Some(path) = &buf.path
+                    && buf.is_rust()
+                    && client.is_alive()
+                {
+                    client.request_inlay_hints(path, &buf.text());
+                }
                 self.status_toast = Some(if self.config.inlay_hints { "Inlay Hints: On" } else { "Inlay Hints: Off" }.into());
             }
             "ra_reload_workspace" => {

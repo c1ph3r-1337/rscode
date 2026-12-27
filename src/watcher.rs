@@ -92,9 +92,9 @@ impl WorkspaceWatcher {
             }
             if change_type == CHANGE_CREATED || change_type == CHANGE_DELETED {
                 batch.tree_dirty = true;
-                if path.file_name().is_some_and(|n| n == "Cargo.toml") {
-                    batch.cargo_cache_dirty = true;
-                }
+            }
+            if path.file_name().is_some_and(|n| n == "Cargo.toml") {
+                batch.cargo_cache_dirty = true;
             }
             batch.git_dirty = true;
             if is_lsp && lsp_seen.insert((path.clone(), change_type)) {
