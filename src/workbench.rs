@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use gpui::{
 
 use crate::config::{AppConfig, launch_terminal};
 use crate::editor::{BufferManager, BufferState};
-use crate::git::{GitState, file_diff_lines, scan_status};
+use crate::git::{GitState, discover_git_repos, file_diff_lines, scan_status_repos};
 use crate::lsp::{
     CodeActionItem, CompletionItem, Diagnostic, LocationItem, LspClient, LspEvent, LspStatus,
     MOD_DEPRECATED, MOD_UNSAFE, TextEditItem, find_rust_analyzer, find_taplo_backend,
@@ -99,7 +100,9 @@ struct ExtensionInfo {
     preset: Option<String>,
 }
 
+type GitStatusSlot = Arc<Mutex<Arc<HashMap<PathBuf, GitState>>>>;
 type GitDiffSlot = Arc<Mutex<Arc<(Option<PathBuf>, HashMap<usize, GitState>)>>>;
+type GitReposCache = Arc<Mutex<Option<(PathBuf, Vec<PathBuf>)>>>;
 type CrateVersionsSlot = Arc<Mutex<Arc<HashMap<String, Option<String>>>>>;
 
 pub struct Workbench {
@@ -109,8 +112,12 @@ pub struct Workbench {
     workspace: Option<PathBuf>,
     expanded_dirs: HashSet<PathBuf>,
     tree: Vec<TreeEntry>,
-    git_status: Arc<Mutex<HashMap<PathBuf, GitState>>>,
+    git_status: GitStatusSlot,
     git_diff: GitDiffSlot,
+    git_repos_cache: GitReposCache,
+    git_refresh_inflight: Arc<AtomicBool>,
+    tree_refresh_at: Option<Instant>,
+    git_refresh_at: Option<Instant>,
     italic_font_family: String,
     space_advance_cache: Arc<Mutex<HashMap<(String, u32), f32>>>,
     cargo_root_cache: Arc<Mutex<HashMap<PathBuf, Option<PathBuf>>>>,
@@ -219,8 +226,12 @@ impl Workbench {
             workspace: None,
             expanded_dirs: HashSet::new(),
             tree: Vec::new(),
-            git_status: Arc::new(Mutex::new(HashMap::new())),
+            git_status: Arc::new(Mutex::new(Arc::new(HashMap::new()))),
             git_diff: Arc::new(Mutex::new(Arc::new((None, HashMap::new())))),
+            git_repos_cache: Arc::new(Mutex::new(None)),
+            git_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            tree_refresh_at: None,
+            git_refresh_at: None,
             italic_font_family,
             space_advance_cache: Arc::new(Mutex::new(HashMap::new())),
             cargo_root_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -337,18 +348,75 @@ impl Workbench {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let keep_going = this.update(cx, |wb, cx| {
                     wb.drain_lsp_events(cx);
+                    let mut should_notify = *wb.run_running.lock().unwrap();
                     if let Some(watcher) = &wb.watcher {
-                        let changes = watcher.poll_changes();
-                        if !changes.is_empty() {
-                            if let Some(c) = &wb.lsp {
-                                c.did_change_watched_files(&changes);
+                        let batch = watcher.poll_batch();
+                        if !batch.is_empty() {
+                            if batch.cargo_cache_dirty
+                                && let Ok(mut cache) = wb.cargo_root_cache.lock()
+                            {
+                                cache.clear();
                             }
-                            if let Some(c) = &wb.taplo_lsp {
-                                c.did_change_watched_files(&changes);
+                            if batch.git_repos_dirty
+                                && let Ok(mut cache) = wb.git_repos_cache.lock()
+                            {
+                                *cache = None;
+                            }
+                            if batch.tree_dirty {
+                                wb.tree_refresh_at = Some(Instant::now());
+                            }
+                            if batch.git_dirty {
+                                wb.git_refresh_at = Some(Instant::now());
+                            }
+                            if !batch.lsp_changes.is_empty() {
+                                if let Some(c) = &wb.lsp {
+                                    c.did_change_watched_files(&batch.lsp_changes);
+                                }
+                                if let Some(c) = &wb.taplo_lsp {
+                                    c.did_change_watched_files(&batch.lsp_changes);
+                                }
+                            }
+                            // Reload active unmodified buffer if edited externally (e.g. from terminal).
+                            if !batch.changed_files.is_empty()
+                                && let Some(buf) = &mut wb.editor
+                                && !buf.dirty
+                                && let Some(active_p) = buf.path.clone()
+                                && batch.changed_files.iter().any(|p| p == &active_p)
+                                && let Ok(disk_text) = std::fs::read_to_string(&active_p)
+                                && disk_text != buf.text()
+                            {
+                                let (cl, cc, sl) = (buf.cursor_line, buf.cursor_col, buf.scroll_line);
+                                let mut reloaded = BufferState::from_text(Some(active_p.clone()), &disk_text);
+                                reloaded.is_linked_rust = buf.is_linked_rust;
+                                reloaded.cursor_line = cl;
+                                reloaded.cursor_col = cc;
+                                reloaded.scroll_line = sl;
+                                reloaded.clamp_cursor();
+                                *buf = reloaded;
+                                wb.notify_lsp_change();
+                                should_notify = true;
                             }
                         }
                     }
-                    let mut should_notify = *wb.run_running.lock().unwrap();
+                    if let Some(at) = wb.tree_refresh_at
+                        && at.elapsed() >= Duration::from_millis(200)
+                    {
+                        wb.tree_refresh_at = None;
+                        wb.rebuild_tree();
+                        should_notify = true;
+                    }
+                    if let Some(at) = wb.git_refresh_at
+                        && at.elapsed() >= Duration::from_millis(300)
+                        && !wb.git_refresh_inflight.load(Ordering::Acquire)
+                    {
+                        wb.git_refresh_at = None;
+                        if let Some(root) = wb.workspace.clone() {
+                            wb.refresh_git_async(root, cx);
+                        }
+                        if let Some(p) = wb.editor.as_ref().and_then(|e| e.path.clone()) {
+                            wb.refresh_diff_async(p, cx);
+                        }
+                    }
                     if wb.pty_term.as_ref().is_some_and(PtyTerminal::take_dirty) {
                         should_notify = true;
                     }
@@ -494,6 +562,11 @@ impl Workbench {
         self.expanded_dirs.insert(abs.clone());
         self.workspace = Some(abs.clone());
         self.watcher = None;
+        if let Ok(mut cache) = self.git_repos_cache.lock() {
+            *cache = None;
+        }
+        self.tree_refresh_at = None;
+        self.git_refresh_at = None;
         self.config.push_recent_folder(&abs);
         self.config.save();
         self.rebuild_tree();
@@ -924,10 +997,35 @@ impl Workbench {
     }
 
     fn refresh_git_async(&self, root: PathBuf, cx: &mut Context<Self>) {
+        // Avoid spawning overlapping `git status` subprocesses during rapid edits.
+        if self
+            .git_refresh_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let slot = self.git_status.clone();
+        let repos_cache = self.git_repos_cache.clone();
+        let inflight = self.git_refresh_inflight.clone();
         let bg = cx.background_executor().spawn(async move {
-            let map = scan_status(&root);
-            *slot.lock().unwrap() = map;
+            let repos = {
+                let cached = repos_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|(r, list)| if r == &root { Some(list.clone()) } else { None });
+                if let Some(list) = cached {
+                    list
+                } else {
+                    let found = discover_git_repos(&root, 4);
+                    *repos_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((root.clone(), found.clone()));
+                    found
+                }
+            };
+            let map = scan_status_repos(&root, &repos);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
+            inflight.store(false, Ordering::Release);
         });
         cx.spawn(async move |this, cx| {
             bg.await;
@@ -968,7 +1066,11 @@ impl Workbench {
                     return None;
                 }
                 let p = e.path();
-                let is_dir = p.is_dir();
+                let is_dir = match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => p.is_dir(),
+                    Ok(ft) => ft.is_dir(),
+                    Err(_) => p.is_dir(),
+                };
                 Some((name, p, is_dir))
             })
             .collect();
@@ -2998,7 +3100,10 @@ impl Workbench {
             );
         }
         let buf = self.editor.as_ref()?;
-        let gs = buf.path.as_ref().and_then(|p| self.git_status.lock().unwrap().get(p).copied());
+        let gs = buf
+            .path
+            .as_ref()
+            .and_then(|p| self.git_status.lock().unwrap_or_else(|e| e.into_inner()).get(p).copied());
         let (git_label, git_color) = match gs {
             Some(GitState::Modified) => ("M", t.git_modified),
             Some(GitState::Untracked) => ("U", t.git_untracked),
@@ -5457,7 +5562,7 @@ impl Workbench {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_uppercase())
             .unwrap_or_else(|| "FILES".into());
-        let git_map = self.git_status.lock().unwrap().clone();
+        let git_map = self.git_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let active_path = self.editor.as_ref().and_then(|e| e.path.clone());
         let icon_btn = |id: &'static str, icon: &'static str| {
             div()

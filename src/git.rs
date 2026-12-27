@@ -10,56 +10,129 @@ pub enum GitState {
     Deleted,
 }
 
-/// Scans `git status --porcelain` relative to `root` without blocking UI.
-pub fn scan_status(root: &Path) -> HashMap<PathBuf, GitState> {
-    let mut map = HashMap::new();
-    let Ok(out) = Command::new("git").arg("-C").arg(root).args(["status", "--porcelain"]).output() else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
+impl GitState {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Untracked => 1,
+            Self::Added => 2,
+            Self::Deleted => 3,
+            Self::Modified => 4,
+        }
     }
-    let repo_root = Command::new("git")
+}
+
+fn insert_higher_priority(map: &mut HashMap<PathBuf, GitState>, path: PathBuf, state: GitState) {
+    match map.get_mut(&path) {
+        Some(existing) if state.priority() > existing.priority() => *existing = state,
+        None => {
+            map.insert(path, state);
+        }
+        _ => {}
+    }
+}
+
+/// Discovers the enclosing git repo for `root`, or all nested git repos inside `root`
+/// (up to `max_depth`, skipping `target` and `node_modules`).
+pub fn discover_git_repos(root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--show-toplevel"])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_else(|| root.to_path_buf());
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.len() < 4 {
+        && out.status.success()
+    {
+        let top = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if top.is_dir() {
+            return vec![top];
+        }
+    }
+    let mut repos = Vec::new();
+    collect_nested_repos(root, 0, max_depth, &mut repos);
+    repos
+}
+
+fn collect_nested_repos(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if matches!(s.as_ref(), "target" | "node_modules" | ".git") {
             continue;
         }
-        let code = &line[..2];
-        let rel = line[3..].trim().trim_matches('"');
-        let rel = rel.rsplit(" -> ").next().unwrap_or(rel);
-        let state = if code == "??" {
-            GitState::Untracked
-        } else if code.contains('D') {
-            GitState::Deleted
-        } else if code.contains('A') {
-            GitState::Added
-        } else {
-            GitState::Modified
+        let path = entry.path();
+        if path.is_dir() {
+            collect_nested_repos(&path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+/// Scans `git status --porcelain` across `repos` and propagates indicators up to `workspace_root`.
+pub fn scan_status_repos(workspace_root: &Path, repos: &[PathBuf]) -> HashMap<PathBuf, GitState> {
+    let mut map = HashMap::new();
+    for repo in repos {
+        let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["status", "--porcelain"])
+            .output()
+        else {
+            continue;
         };
-        let full = repo_root.join(rel);
-        map.insert(full.clone(), state);
-        // Propagate status dot up to ancestor directories inside `root`.
-        let mut dir = full.parent();
-        while let Some(d) = dir {
-            if !d.starts_with(&repo_root) {
-                break;
+        if !out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.len() < 4 {
+                continue;
             }
-            map.entry(d.to_path_buf()).or_insert(state);
-            if d == repo_root {
-                break;
+            let code = &line[..2];
+            let rel = line[3..].trim().trim_matches('"');
+            let rel = rel.rsplit(" -> ").next().unwrap_or(rel);
+            let state = if code == "??" {
+                GitState::Untracked
+            } else if code.contains('D') {
+                GitState::Deleted
+            } else if code.contains('A') {
+                GitState::Added
+            } else {
+                GitState::Modified
+            };
+            let full = repo.join(rel);
+            insert_higher_priority(&mut map, full.clone(), state);
+            // Propagate status dot up to ancestor directories inside both `repo` and `workspace_root`.
+            let mut dir = full.parent();
+            while let Some(d) = dir {
+                let within_repo = d.starts_with(repo);
+                let within_ws = d.starts_with(workspace_root);
+                if !within_repo && !within_ws {
+                    break;
+                }
+                insert_higher_priority(&mut map, d.to_path_buf(), state);
+                if d == repo && !within_ws {
+                    break;
+                }
+                if d == workspace_root {
+                    break;
+                }
+                dir = d.parent();
             }
-            dir = d.parent();
         }
     }
     map
+}
+
+/// Convenience wrapper for single-shot status scans.
+#[allow(dead_code)]
+pub fn scan_status(root: &Path) -> HashMap<PathBuf, GitState> {
+    let repos = discover_git_repos(root, 4);
+    scan_status_repos(root, &repos)
 }
 
 /// Parses unified `git diff -U0` output into 0-indexed line states for the editor overview ruler.
@@ -135,5 +208,29 @@ mod tests {
         assert_eq!(m.get(&6), Some(&GitState::Added));
         assert_eq!(m.get(&11), Some(&GitState::Modified));
         assert_eq!(m.get(&15), Some(&GitState::Deleted));
+    }
+
+    #[test]
+    fn discovers_nested_git_repos_and_skips_target() {
+        let root = std::env::temp_dir().join(format!("rscode_nested_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("chapter1/proj");
+        std::fs::create_dir_all(sub.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target/fake/.git")).unwrap();
+        let repos = discover_git_repos(&root, 4);
+        assert_eq!(repos, vec![sub]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn priority_prefers_modified_over_untracked() {
+        let mut m = HashMap::new();
+        let p = PathBuf::from("/ws/proj");
+        insert_higher_priority(&mut m, p.clone(), GitState::Untracked);
+        assert_eq!(m.get(&p), Some(&GitState::Untracked));
+        insert_higher_priority(&mut m, p.clone(), GitState::Modified);
+        assert_eq!(m.get(&p), Some(&GitState::Modified));
+        insert_higher_priority(&mut m, p.clone(), GitState::Untracked);
+        assert_eq!(m.get(&p), Some(&GitState::Modified));
     }
 }
