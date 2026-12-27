@@ -6295,9 +6295,9 @@ impl Workbench {
         let handle_h = self.s(6.0);
         let header_h = self.s(32.0);
         let pad_v = self.s(12.0);
-        let body_h = (self.s(self.config.bottom_height) - handle_h - header_h - pad_v).max(row_h * 3.0);
-        let rows = (body_h / row_h).floor().max(3.0) as usize;
-        if show_output_input { rows.saturating_sub(1).max(2) } else { rows }
+        let body_h = (self.s(self.config.bottom_height) - handle_h - header_h - pad_v).max(row_h);
+        let rows = (body_h / row_h).floor().max(1.0) as usize;
+        if show_output_input { rows.saturating_sub(1).max(1) } else { rows }
     }
 
     fn sync_pty_size(&mut self, window: &Window) {
@@ -6396,13 +6396,18 @@ impl Workbench {
             None => "Terminal".to_owned(),
         };
         let term_cwd_label = if is_term {
-            self.terminal_cwd.as_deref().map(display_short_path)
+            self.terminal_cwd
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
         } else {
             None
         };
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .flex_none()
+                .whitespace_nowrap()
                 .cursor_pointer()
                 .pb(px(self.s(3.0)))
                 .border_b_1()
@@ -6417,6 +6422,7 @@ impl Workbench {
             .w_full()
             .h(px(panel_h))
             .flex_none()
+            .overflow_hidden()
             .bg(t.panel_bg)
             .flex()
             .flex_col()
@@ -6460,17 +6466,24 @@ impl Workbench {
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .h(px(self.s(32.0)))
                     .flex_none()
+                    .overflow_hidden()
                     .px(px(self.s(16.0)))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(self.s(12.0)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap(px(self.s(18.0)))
+                            .gap(px(self.s(14.0)))
                             .child(tab_btn("tab-output", if running { "Output •" } else { "Output" }, tab == BottomTab::Output).on_click(cx.listener(|wb, _, _, cx| {
                                 wb.bottom_tab = BottomTab::Output;
                                 wb.terminal_focused = false;
@@ -6480,6 +6493,8 @@ impl Workbench {
                             .child(
                                 div()
                                     .id("tab-problems")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .pb(px(self.s(3.0)))
                                     .border_b_1()
@@ -6509,6 +6524,8 @@ impl Workbench {
                             .child(
                                 div()
                                     .id("tab-terminal")
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .pb(px(self.s(3.0)))
                                     .border_b_1()
@@ -6530,7 +6547,8 @@ impl Workbench {
                             .when_some(term_cwd_label, |el, dir| {
                                 el.child(
                                     div()
-                                        .max_w(px(self.s(360.0)))
+                                        .flex_1()
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
@@ -6540,11 +6558,12 @@ impl Workbench {
                                 )
                             })
                             .when(scroll_off > 0, |el| {
-                                el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(format!("↑ {scroll_off}")))
+                                el.child(div().flex_none().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(format!("↑ {scroll_off}")))
                             }),
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(self.s(4.0)))
