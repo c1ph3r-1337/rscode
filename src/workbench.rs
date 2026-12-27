@@ -608,6 +608,7 @@ impl Workbench {
                 if abs.file_name().is_some_and(|n| n == "Cargo.toml") {
                     self.check_cargo_toml_crates(cx);
                 }
+                self.sync_terminal_cwd_for_active();
                 self.refresh_diff_async(abs, cx);
                 cx.notify();
             }
@@ -1435,11 +1436,38 @@ impl Workbench {
         }
     }
 
+    fn terminal_dir_for_active(&self) -> PathBuf {
+        if let Some(raw) = self.editor.as_ref().and_then(|e| e.path.as_ref()) {
+            let abs = absolute_path(raw);
+            if let Some(root) = find_cargo_package_root(&abs).or_else(|| find_cargo_root(&abs)) {
+                return root;
+            }
+            if let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.to_path_buf();
+            }
+        }
+        self.workspace.clone().unwrap_or_else(crate::platform::home_dir)
+    }
+
+    fn sync_terminal_cwd_for_active(&mut self) {
+        let target = self.terminal_dir_for_active();
+        if self.terminal_cwd.as_deref() == Some(target.as_path()) {
+            return;
+        }
+        self.terminal_cwd = Some(target.clone());
+        if let Some(pty) = &self.pty_term
+            && pty.is_alive()
+        {
+            pty.cd_to(&target);
+        }
+    }
+
     fn ensure_pty_terminal(&mut self) {
         if self.pty_term.as_ref().is_some_and(PtyTerminal::is_alive) {
             return;
         }
-        let cwd = self.terminal_cwd.clone().unwrap_or_else(|| self.current_cwd());
+        let cwd = self.terminal_cwd.clone().unwrap_or_else(|| self.terminal_dir_for_active());
+        self.terminal_cwd = Some(cwd.clone());
         let (rows, cols) = self.pty_size;
         if let Ok(pty) = PtyTerminal::spawn(&cwd, rows, cols) {
             self.pty_term = Some(pty);
@@ -1489,7 +1517,7 @@ impl Workbench {
     }
 
     fn open_external_kitty(&mut self) {
-        let cwd = self.current_cwd();
+        let cwd = self.terminal_dir_for_active();
         match launch_terminal(self.config.terminal.as_deref(), &cwd, None) {
             Ok(term) => self.status_toast = Some(format!("Launched {term}")),
             Err(err) => self.status_toast = Some(format!("Terminal error: {err}")),
@@ -6146,6 +6174,7 @@ impl Workbench {
                                         }
                                         if wb.editor.as_ref().and_then(|e| e.path.as_ref()) == Some(&p) {
                                             wb.editor = wb.buffer_mgr.active_buf().cloned();
+                                            wb.sync_terminal_cwd_for_active();
                                         }
                                     }
                                     cx.notify();
@@ -6366,6 +6395,11 @@ impl Workbench {
             Some(s) => format!("Terminal · {} (exited)", s.shell_name),
             None => "Terminal".to_owned(),
         };
+        let term_cwd_label = if is_term {
+            self.terminal_cwd.as_deref().map(display_short_path)
+        } else {
+            None
+        };
         let tab_btn = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
@@ -6493,6 +6527,18 @@ impl Workbench {
                                         cx.notify();
                                     })),
                             )
+                            .when_some(term_cwd_label, |el, dir| {
+                                el.child(
+                                    div()
+                                        .max_w(px(self.s(360.0)))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(self.s(10.5)))
+                                        .text_color(t.fg_muted)
+                                        .child(dir),
+                                )
+                            })
                             .when(scroll_off > 0, |el| {
                                 el.child(div().text_size(px(self.s(10.5))).text_color(t.fg_muted).child(format!("↑ {scroll_off}")))
                             }),
