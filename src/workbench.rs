@@ -122,6 +122,7 @@ pub struct Workbench {
     overlay_hovered: Option<usize>,
     lsp: Option<Arc<LspClient>>,
     lsp_starting_root: Option<PathBuf>,
+    lsp_last_restart: Option<(PathBuf, Instant)>,
     lsp_status: LspStatus,
     taplo_lsp: Option<Arc<LspClient>>,
     taplo_status: LspStatus,
@@ -231,6 +232,7 @@ impl Workbench {
             overlay_hovered: None,
             lsp: None,
             lsp_starting_root: None,
+            lsp_last_restart: None,
             lsp_status: LspStatus::Idle,
             taplo_lsp: None,
             taplo_status: LspStatus::Idle,
@@ -405,7 +407,7 @@ impl Workbench {
                         }
                     }
                     if let Some(at) = wb.hints_refresh_at
-                        && at.elapsed() >= Duration::from_millis(100)
+                        && at.elapsed() >= Duration::from_millis(220)
                     {
                         wb.hints_refresh_at = None;
                         if let (Some(client), Some(buf)) = (&wb.lsp, &wb.editor)
@@ -567,17 +569,19 @@ impl Workbench {
                     }
                     let lsp_root = cargo_root.or_else(|| self.workspace.clone());
                     if let Some(root) = lsp_root
-                        && self.lsp.as_ref().is_none_or(|c| c.root != root)
+                        && self.lsp.as_ref().is_none_or(|c| c.root != root || !c.is_alive())
                         && self.lsp_starting_root.as_ref() != Some(&root)
                     {
                         self.start_lsp_for(root, cx);
                     }
-                    if let Some(client) = &self.lsp {
+                    if let Some(client) = &self.lsp
+                        && client.is_alive()
+                    {
                         let text = buf.text();
                         client.did_open(&abs, &text);
                         client.request_inlay_hints(&abs, &text);
                         client.request_semantic_tokens(&abs);
-                        self.hints_refresh_at = Some(Instant::now());
+                        self.hints_refresh_at = None;
                     }
                 }
                 if buf.is_toml() {
@@ -627,7 +631,7 @@ impl Workbench {
         if self.config.is_extension_disabled("rust-lang.rust-analyzer") {
             return;
         }
-        if self.lsp.as_ref().is_some_and(|c| c.root == root)
+        if self.lsp.as_ref().is_some_and(|c| c.root == root && c.is_alive())
             || self.lsp_starting_root.as_ref() == Some(&root)
         {
             return;
@@ -756,6 +760,7 @@ impl Workbench {
         .into_iter()
         .flatten()
         .collect();
+        let mut restart_ra_root: Option<PathBuf> = None;
         for (server, client) in clients {
             let is_ra = server == "rust-analyzer";
             let events = client.poll_events();
@@ -767,10 +772,25 @@ impl Workbench {
                 match ev {
                     LspEvent::Status(st) => {
                         let is_ready = st == LspStatus::Ready;
+                        let is_err = matches!(st, LspStatus::Error(_));
                         if is_ra {
-                            self.lsp_status = st;
+                            self.lsp_status = st.clone();
                         } else {
-                            self.taplo_status = st;
+                            self.taplo_status = st.clone();
+                        }
+                        if is_err && is_ra && !client.is_alive() {
+                            self.push_lsp_log(server, format!("server stopped ({}) — will attempt restart", self.lsp_status.label()));
+                            let root = client.root.clone();
+                            let can_restart = self
+                                .lsp_last_restart
+                                .as_ref()
+                                .is_none_or(|(prev, at)| prev != &root || at.elapsed() >= Duration::from_secs(10));
+                            if self.lsp.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                                self.lsp = None;
+                            }
+                            if can_restart {
+                                restart_ra_root = Some(root);
+                            }
                         }
                         if is_ready
                             && let Some(buf) = &self.editor
@@ -782,7 +802,7 @@ impl Workbench {
                             if is_ra {
                                 client.request_inlay_hints(path, &text);
                                 client.request_semantic_tokens(path);
-                                self.hints_refresh_at = Some(Instant::now());
+                                self.hints_refresh_at = None;
                             }
                         }
                     }
@@ -810,6 +830,7 @@ impl Workbench {
                             && crate::lsp::file_uri(p) == uri
                             && version >= client.current_doc_version(p)
                             && request_gen >= client.latest_gen_for(&uri, "inlay")
+                            && (!items.is_empty() || self.lsp_status == LspStatus::Ready || buf.inlay_hints.is_empty())
                         {
                             buf.inlay_hints = items;
                         }
@@ -891,6 +912,11 @@ impl Workbench {
                     }
                 }
             }
+        }
+        if let Some(root) = restart_ra_root {
+            self.lsp_last_restart = Some((root.clone(), Instant::now()));
+            self.start_lsp_for(root, cx);
+            changed = true;
         }
         if changed {
             cx.notify();

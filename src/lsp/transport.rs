@@ -18,20 +18,31 @@ pub fn write_lsp_message(writer: &mut impl Write, val: &Value) -> std::io::Resul
     writer.flush()
 }
 
+pub enum ReadMessage {
+    Msg(Value),
+    Skip,
+    Eof,
+}
+
 #[cfg(test)]
 pub fn read_lsp_message(reader: &mut impl BufRead) -> Option<Value> {
     let mut line = String::new();
     let mut body = Vec::new();
-    read_lsp_message_reuse(reader, &mut line, &mut body)
+    match read_lsp_message_reuse(reader, &mut line, &mut body) {
+        ReadMessage::Msg(v) => Some(v),
+        ReadMessage::Skip | ReadMessage::Eof => None,
+    }
 }
 
-pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String, buf: &mut Vec<u8>) -> Option<Value> {
+pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String, buf: &mut Vec<u8>) -> ReadMessage {
     let mut content_len: Option<usize> = None;
     loop {
         line.clear();
-        let n = reader.read_line(line).ok()?;
+        let Ok(n) = reader.read_line(line) else {
+            return ReadMessage::Eof;
+        };
         if n == 0 {
-            return None;
+            return ReadMessage::Eof;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -44,12 +55,19 @@ pub fn read_lsp_message_reuse(reader: &mut impl BufRead, line: &mut String, buf:
             content_len = len.trim().parse().ok();
         }
     }
-    let len = content_len?;
+    let Some(len) = content_len else {
+        return ReadMessage::Skip;
+    };
     if len > MAX_LSP_MESSAGE_BYTES {
-        return None;
+        return ReadMessage::Eof;
     }
     buf.resize(len, 0);
-    reader.read_exact(buf).ok()?;
-    serde_json::from_slice(buf).ok()
+    if reader.read_exact(buf).is_err() {
+        return ReadMessage::Eof;
+    }
+    match serde_json::from_slice(buf) {
+        Ok(v) => ReadMessage::Msg(v),
+        Err(_) => ReadMessage::Skip,
+    }
 }
 

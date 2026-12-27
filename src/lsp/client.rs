@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use super::encoding::{PositionEncoding, byte_to_lsp_col, file_uri, uri_to_path};
 #[cfg(test)]
 use super::encoding::lsp_col_to_byte;
 use super::rust_analyzer::{default_configuration_for_section, find_rust_analyzer, strip_snippet_placeholders};
-use super::transport::{MAX_STDERR_LINES, lock_unpoison, read_lsp_message_reuse, write_lsp_message};
+use super::transport::{MAX_STDERR_LINES, ReadMessage, lock_unpoison, read_lsp_message_reuse, write_lsp_message};
 #[cfg(test)]
 use super::transport::MAX_LSP_MESSAGE_BYTES;
 use super::types::{
@@ -52,6 +53,7 @@ struct LspReaderCtx {
     stdin: Arc<Mutex<ChildStdin>>,
     init_flag: Arc<Mutex<bool>>,
     shutdown_done: Arc<Mutex<bool>>,
+    alive: Arc<AtomicBool>,
     pending_after_init: Arc<Mutex<Vec<Value>>>,
     legend: Arc<Mutex<Vec<Arc<str>>>>,
     mod_legend: Arc<Mutex<Vec<String>>>,
@@ -73,6 +75,7 @@ pub struct LspClient {
     pub root: PathBuf,
     initialized: Arc<Mutex<bool>>,
     shutdown_done: Arc<Mutex<bool>>,
+    alive: Arc<AtomicBool>,
     pending_after_init: Arc<Mutex<Vec<Value>>>,
     encoding: Arc<Mutex<PositionEncoding>>,
     #[allow(dead_code)]
@@ -103,6 +106,7 @@ impl LspClient {
         let pending: Arc<Mutex<HashMap<i64, (PendingKind, String)>>> = Arc::new(Mutex::new(HashMap::new()));
         let initialized = Arc::new(Mutex::new(false));
         let shutdown_done = Arc::new(Mutex::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let pending_after_init: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let token_legend: Arc<Mutex<Vec<Arc<str>>>> = Arc::new(Mutex::new(Vec::new()));
         let token_mod_legend: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -134,6 +138,7 @@ impl LspClient {
             stdin: stdin.clone(),
             init_flag: initialized.clone(),
             shutdown_done: shutdown_done.clone(),
+            alive: alive.clone(),
             pending_after_init: pending_after_init.clone(),
             legend: token_legend,
             mod_legend: token_mod_legend,
@@ -143,9 +148,16 @@ impl LspClient {
             let mut reader = BufReader::new(stdout);
             let mut hdr_buf = String::new();
             let mut body_buf = Vec::new();
-            while let Some(msg) = read_lsp_message_reuse(&mut reader, &mut hdr_buf, &mut body_buf) {
-                handle_message(msg, &ctx);
+            loop {
+                match read_lsp_message_reuse(&mut reader, &mut hdr_buf, &mut body_buf) {
+                    ReadMessage::Msg(msg) => handle_message(msg, &ctx),
+                    ReadMessage::Skip => {
+                        let _ = ctx.tx.send(LspEvent::Log("skipped unparseable LSP frame".into()));
+                    }
+                    ReadMessage::Eof => break,
+                }
             }
+            ctx.alive.store(false, Ordering::Release);
             if !*lock_unpoison(&ctx.shutdown_done) {
                 let _ = ctx.tx.send(LspEvent::Status(LspStatus::Error("exited".into())));
             }
@@ -165,6 +177,7 @@ impl LspClient {
             root: root.to_path_buf(),
             initialized,
             shutdown_done,
+            alive,
             pending_after_init,
             encoding,
             stderr_log,
@@ -193,6 +206,10 @@ impl LspClient {
         out
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !*lock_unpoison(&self.shut_down)
+    }
+
     pub fn latest_gen_for(&self, uri: &str, kind: &str) -> u64 {
         let slot = match kind {
             "inlay" => ReqSlot::InlayHints,
@@ -200,6 +217,8 @@ impl LspClient {
             "hover" => ReqSlot::Hover,
             "completion" => ReqSlot::Completion,
             "definition" => ReqSlot::Definition,
+            "references" => ReqSlot::References,
+            "formatting" => ReqSlot::Formatting,
             "code_action" => ReqSlot::CodeAction,
             _ => return 0,
         };
@@ -211,12 +230,22 @@ impl LspClient {
 
     fn send_json(&self, val: &Value) {
         let method = val.get("method").and_then(Value::as_str);
-        if method != Some("initialize") && !*lock_unpoison(&self.initialized) {
-            lock_unpoison(&self.pending_after_init).push(val.clone());
-            return;
+        if method != Some("initialize") {
+            // Check `initialized` and enqueue under the same `pending_after_init` lock
+            // so no `didOpen`/`didChange` can be lost between drain and flag flip.
+            let mut queue = lock_unpoison(&self.pending_after_init);
+            if !*lock_unpoison(&self.initialized) {
+                queue.push(val.clone());
+                return;
+            }
         }
-        if let Ok(mut w) = self.stdin.lock() {
-            let _ = write_lsp_message(&mut *w, val);
+        if let Ok(mut w) = self.stdin.lock()
+            && let Err(e) = write_lsp_message(&mut *w, val)
+        {
+            self.alive.store(false, Ordering::Release);
+            if !*lock_unpoison(&self.shut_down) {
+                let _ = self.events_tx.send(LspEvent::Status(LspStatus::Error(format!("write failed: {e}"))));
+            }
         }
     }
 
@@ -727,6 +756,9 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
         let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
         if code == -32801 && matches!(kind, PendingKind::InlayHints { .. } | PendingKind::SemanticTokens { .. }) {
             let _ = ctx.tx.send(LspEvent::RefreshHints);
+        } else {
+            let m = err.get("message").and_then(Value::as_str).unwrap_or("LSP error");
+            let _ = ctx.tx.send(LspEvent::Log(format!("error {code}: {m}")));
         }
         return;
     }
@@ -746,14 +778,19 @@ fn handle_message(msg: Value, ctx: &LspReaderCtx) {
             if let Some(mods) = result["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"].as_array() {
                 *lock_unpoison(&ctx.mod_legend) = mods.iter().filter_map(Value::as_str).map(str::to_owned).collect();
             }
+            // Drain queued messages and flip `init_flag` atomically under `pending_after_init` lock.
+            let queued = {
+                let mut q = lock_unpoison(&ctx.pending_after_init);
+                let drained = std::mem::take(&mut *q);
+                *lock_unpoison(&ctx.init_flag) = true;
+                drained
+            };
             if let Ok(mut w) = ctx.stdin.lock() {
                 let _ = write_lsp_message(&mut *w, &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
-                let queued = std::mem::take(&mut *lock_unpoison(&ctx.pending_after_init));
                 for item in queued {
                     let _ = write_lsp_message(&mut *w, &item);
                 }
             }
-            *lock_unpoison(&ctx.init_flag) = true;
             let _ = ctx.tx.send(LspEvent::Status(LspStatus::Ready));
             let _ = ctx.tx.send(LspEvent::RefreshHints);
         }
@@ -1013,6 +1050,23 @@ mod tests {
         write_lsp_message(&mut wire, &input).unwrap();
         let parsed = read_lsp_message(&mut BufReader::new(wire.as_slice())).unwrap();
         assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn skips_malformed_json_frame_without_closing_stream() {
+        let bad = b"not-json";
+        let good = br#"{"jsonrpc":"2.0","method":"ping"}"#;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("Content-Length: {}\r\n\r\n", bad.len()).as_bytes());
+        wire.extend_from_slice(bad);
+        wire.extend_from_slice(format!("Content-Length: {}\r\n\r\n", good.len()).as_bytes());
+        wire.extend_from_slice(good);
+        let mut reader = BufReader::new(wire.as_slice());
+        let mut line = String::new();
+        let mut body = Vec::new();
+        assert!(matches!(read_lsp_message_reuse(&mut reader, &mut line, &mut body), ReadMessage::Skip));
+        assert!(matches!(read_lsp_message_reuse(&mut reader, &mut line, &mut body), ReadMessage::Msg(_)));
+        assert!(matches!(read_lsp_message_reuse(&mut reader, &mut line, &mut body), ReadMessage::Eof));
     }
 
     #[test]
