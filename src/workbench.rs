@@ -63,6 +63,12 @@ enum BottomTab {
     Terminal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunTarget {
+    Terminal,
+    Output,
+}
+
 #[derive(Clone, Debug)]
 struct ExplorerContextMenu {
     target: Option<PathBuf>,
@@ -1880,7 +1886,28 @@ impl Workbench {
         self.workspace.clone()
     }
 
+    fn default_run_target(&self) -> RunTarget {
+        if self.config.run_in_terminal { RunTarget::Terminal } else { RunTarget::Output }
+    }
+
+    fn toggle_run_target(&mut self) {
+        self.config.run_in_terminal = !self.config.run_in_terminal;
+        self.config.save();
+        self.status_toast = Some(
+            if self.config.run_in_terminal {
+                "Run Target: Terminal (F5)"
+            } else {
+                "Run Target: Output (F5)"
+            }
+            .into(),
+        );
+    }
+
     fn run_active_rust(&mut self) {
+        self.run_active_rust_in(self.default_run_target());
+    }
+
+    fn run_active_rust_in(&mut self, target: RunTarget) {
         let Some(buf) = &mut self.editor else {
             self.status_toast = Some("Open a Rust file before running".into());
             return;
@@ -1897,9 +1924,44 @@ impl Workbench {
         };
         let path = absolute_path(&raw_path);
         let has_main = !buf.main_lines.is_empty();
-        match run_command_for_file(&path, has_main) {
-            Ok((cmd, cwd)) => self.run_in_panel_cwd(cmd, BottomTab::Output, Some(cwd)),
-            Err(msg) => self.status_toast = Some(msg),
+        let (cmd, cwd) = match run_command_for_file(&path, has_main) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.status_toast = Some(msg);
+                return;
+            }
+        };
+        match target {
+            RunTarget::Output => self.run_in_panel_cwd(cmd, BottomTab::Output, Some(cwd)),
+            RunTarget::Terminal => self.run_cmd_in_terminal(cmd, cwd),
+        }
+    }
+
+    fn run_cmd_in_terminal(&mut self, cmd: String, cwd: PathBuf) {
+        let had_live_pty = self.pty_term.as_ref().is_some_and(PtyTerminal::is_alive);
+        let need_cd = had_live_pty && self.terminal_cwd.as_deref() != Some(cwd.as_path());
+        self.terminal_cwd = Some(cwd.clone());
+        self.bottom_open = true;
+        self.bottom_tab = BottomTab::Terminal;
+        self.terminal_focused = true;
+        self.output_focused = false;
+        self.terminal_scroll = 0;
+        if let Some(buf) = &mut self.editor {
+            buf.find_focused = false;
+        }
+        self.ensure_pty_terminal();
+        if let Some(pty) = &self.pty_term
+            && pty.is_alive()
+        {
+            let line = if need_cd {
+                format!("cd {} && {cmd}\r", sh_quote(&cwd.to_string_lossy()))
+            } else {
+                format!("{cmd}\r")
+            };
+            pty.write_bytes(line.as_bytes());
+        } else {
+            // Windows / non-PTY fallback.
+            self.run_in_panel_cwd(cmd, BottomTab::Terminal, Some(cwd));
         }
     }
 
@@ -1986,6 +2048,15 @@ impl Workbench {
         }
         if ctrl && key == "0" {
             self.zoom_reset();
+            cx.notify();
+            return;
+        }
+        if key == "f5" {
+            if shift {
+                self.run_active_rust_in(RunTarget::Output);
+            } else {
+                self.run_active_rust();
+            }
             cx.notify();
             return;
         }
@@ -2588,11 +2659,6 @@ impl Workbench {
             }
             return;
         }
-        if key == "f5" {
-            self.run_active_rust();
-            cx.notify();
-            return;
-        }
         if key == "escape" {
             self.hover_text = None;
             self.completions.clear();
@@ -2884,6 +2950,9 @@ impl Workbench {
             "terminal" => self.toggle_terminal_panel(),
             "terminal_external" => self.open_external_kitty(),
             "run_rust" => self.run_active_rust(),
+            "run_rust_terminal" => self.run_active_rust_in(RunTarget::Terminal),
+            "run_rust_output" => self.run_active_rust_in(RunTarget::Output),
+            "toggle_run_target" => self.toggle_run_target(),
             "cargo_check" => {
                 let cwd = self.active_cargo_dir();
                 self.run_in_panel_cwd("cargo check".into(), BottomTab::Output, cwd);
@@ -3037,6 +3106,9 @@ impl Workbench {
             ("Terminal: Toggle Integrated Terminal", "terminal", vec!["Ctrl", "`"]),
             ("Terminal: Open External Kitty Window", "terminal_external", vec![]),
             ("Rust: Run Active File / Cargo Run", "run_rust", vec!["F5"]),
+            ("Rust: Run in Terminal", "run_rust_terminal", vec!["F5"]),
+            ("Rust: Run in Output Panel", "run_rust_output", vec!["Shift", "F5"]),
+            ("Run: Toggle Default Target (Terminal / Output)", "toggle_run_target", vec![]),
             ("Rust: Cargo Check", "cargo_check", vec![]),
             ("Rust: Cargo Test", "cargo_test", vec![]),
             ("rust-analyzer: Hover Documentation", "hover", vec![]),
@@ -3371,6 +3443,25 @@ impl Workbench {
                     .items_center()
                     .gap(px(self.s(2.0)))
                     .opacity(if self.header_hovered { 1.0 } else { 0.0 })
+                    .child(
+                        div()
+                            .id("hdr-run-target")
+                            .cursor_pointer()
+                            .h(px(self.s(22.0)))
+                            .px(px(self.s(6.0)))
+                            .rounded(px(self.s(5.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(self.s(10.5)))
+                            .text_color(if self.config.run_in_terminal { t.accent } else { t.fg_muted })
+                            .hover(|d| d.bg(t.list_hover).text_color(t.fg))
+                            .child(if self.config.run_in_terminal { "Term" } else { "Out" })
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.toggle_run_target();
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .id("hdr-run")
@@ -6761,7 +6852,12 @@ impl Workbench {
                                     .hover(|d| d.bg(t.list_hover))
                                     .child(gpui::svg().path("play.svg").size(px(self.s(12.0))).text_color(t.fg_muted))
                                     .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.run_active_rust();
+                                        let target = if wb.bottom_tab == BottomTab::Output {
+                                            RunTarget::Output
+                                        } else {
+                                            wb.default_run_target()
+                                        };
+                                        wb.run_active_rust_in(target);
                                         cx.notify();
                                     })),
                             )

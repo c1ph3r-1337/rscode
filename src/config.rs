@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub code_lens: bool,
     pub auto_save: bool,
     pub auto_save_delay_ms: u64,
+    pub run_in_terminal: bool,
     pub terminal: Option<String>,
     pub recent_folders: Vec<PathBuf>,
     pub recent_files: Vec<PathBuf>,
@@ -49,6 +50,7 @@ impl Default for AppConfig {
             code_lens: true,
             auto_save: true,
             auto_save_delay_ms: 800,
+            run_in_terminal: true,
             terminal: None,
             recent_folders: Vec::new(),
             recent_files: Vec::new(),
@@ -257,5 +259,14 @@ mod tests {
         assert_eq!(cfg.zoom_scale(), 3.0);
         cfg.zoom_level = -50.0;
         assert_eq!(cfg.zoom_scale(), 0.5);
+    }
+
+    #[test]
+    fn run_in_terminal_defaults_to_true_for_old_configs() {
+        assert!(AppConfig::default().run_in_terminal);
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.run_in_terminal);
+        let custom: AppConfig = serde_json::from_str(r#"{"run_in_terminal": false}"#).unwrap();
+        assert!(!custom.run_in_terminal);
     }
 }
